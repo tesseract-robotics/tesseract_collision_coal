@@ -347,6 +347,8 @@ CollisionGeometryPtr createShapePrimitive(const tesseract::geometry::Octree::Con
     }
     default:
     {
+      // The collision object wrapper expands a sphere octree leaf by leaf (addSphereOctreeObjects); it never
+      // asks for a single shape for one.
       TESSERACT_LOG_ERROR("This Coal octree sub shape type ({}) is not supported for geometry octree",
                           static_cast<int>(geom->getSubType()));
       return nullptr;
@@ -1325,6 +1327,26 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
   return cdata->done;
 }
 
+/// True for an octree whose leaves are collided as spheres, which the wrapper expands leaf by leaf.
+static bool isSphereOctree(const tesseract::geometry::Geometry& geom)
+{
+  return geom.getType() == tesseract::geometry::GeometryType::OCTREE &&
+         static_cast<const tesseract::geometry::Octree&>(geom).getSubType() != tesseract::geometry::OctreeSubType::BOX;
+}
+
+/// The Coal shape for @p geom, or an exception naming the link: a link added with geometry Coal cannot
+/// build a shape from must not be registered without it, where it would never report a contact.
+static CollisionGeometryPtr requireShapePrimitive(const tesseract::common::LinkId& id,
+                                                  const CollisionShapeConstPtr& geom)
+{
+  CollisionGeometryPtr shape = createShapePrimitive(geom);
+  if (shape == nullptr)
+    throw std::runtime_error("Link '" + id.name() + "': Coal cannot build a collision shape from its " +
+                             tesseract::geometry::GeometryTypeStrings.at(static_cast<std::size_t>(geom->getType())) +
+                             " geometry");
+  return shape;
+}
+
 CollisionObjectWrapperBase::CollisionObjectWrapperBase(tesseract::common::LinkId&& id,
                                                        const int& type_id,
                                                        CollisionShapesConst&& shapes,
@@ -1348,35 +1370,65 @@ CollisionObjectWrapperBase::CollisionObjectWrapperBase(tesseract::common::LinkId
       const auto& meshes = std::static_pointer_cast<const tesseract::geometry::CompoundMesh>(shapes_[i])->getMeshes();
       int subshape_index = 0;
       for (const auto& mesh : meshes)
-      {
-        const CollisionGeometryPtr subshape = createShapePrimitive(mesh);
-        if (subshape != nullptr)
-        {
-          auto co = std::make_shared<CoalCollisionObjectWrapper>(subshape, /*compute_local_aabb=*/false);
-          co->setUserData(this);
-          co->setShapeIndex(static_cast<int>(i));
-          co->setSourceShapeIndex(static_cast<int>(i));
-          co->setSourceSubshapeIndex(subshape_index++);
-          co->setTransform(coal::Transform3s(shape_poses_[i].rotation(), shape_poses_[i].translation()));
-          co->updateAABB();
-          collision_objects_.push_back(co);
-        }
-      }
+        addCollisionObject(i, requireShapePrimitive(link_id_, mesh), subshape_index++, Eigen::Vector3d::Zero());
+    }
+    else if (isSphereOctree(*shapes_[i]))
+    {
+      addSphereOctreeObjects(i);
     }
     else
     {
-      const CollisionGeometryPtr subshape = createShapePrimitive(shapes_[i]);
-      if (subshape != nullptr)
-      {
-        auto co = std::make_shared<CoalCollisionObjectWrapper>(subshape, /*compute_local_aabb=*/false);
-        co->setUserData(this);
-        co->setShapeIndex(static_cast<int>(i));
-        co->setSourceShapeIndex(static_cast<int>(i));
-        co->setTransform(coal::Transform3s(shape_poses_[i].rotation(), shape_poses_[i].translation()));
-        co->updateAABB();
-        collision_objects_.push_back(co);
-      }
+      addCollisionObject(i, requireShapePrimitive(link_id_, shapes_[i]), -1, Eigen::Vector3d::Zero());
     }
+  }
+}
+
+void CollisionObjectWrapperBase::addCollisionObject(std::size_t shape_index,
+                                                    const CollisionGeometryPtr& geometry,
+                                                    int subshape_index,
+                                                    const Eigen::Vector3d& local_offset)
+{
+  auto co = std::make_shared<CoalCollisionObjectWrapper>(geometry, /*compute_local_aabb=*/false);
+  co->setUserData(this);
+  co->setShapeIndex(static_cast<int>(shape_index));
+  co->setSourceShapeIndex(static_cast<int>(shape_index));
+  if (subshape_index >= 0)
+    co->setSourceSubshapeIndex(subshape_index);
+  co->setLocalOffset(local_offset);
+  const Eigen::Isometry3d& shape_pose = shape_poses_[shape_index];
+  co->setTransform(coal::Transform3s(shape_pose.rotation(), shape_pose * local_offset));
+  co->updateAABB();
+  collision_objects_.push_back(co);
+}
+
+void CollisionObjectWrapperBase::addSphereOctreeObjects(std::size_t shape_index)
+{
+  // Coal has no octree of spheres, so each occupied leaf becomes a sphere of its own, at the leaf's centre,
+  // with the radius and the leaf order of tesseract's Bullet backend (bullet_utils.cpp, createShapePrimitive
+  // for an Octree): half the leaf's edge inside it, half its face diagonal around it. The leaf ordinal is
+  // reported as the contact's subshape id, as Bullet reports its compound child.
+  const auto& geom = std::static_pointer_cast<const tesseract::geometry::Octree>(shapes_[shape_index]);
+  const octomap::OcTree& octree = *geom->getOctree();
+  const double occupancy_threshold = octree.getOccupancyThres();
+  const bool inside = (geom->getSubType() == tesseract::geometry::OctreeSubType::SPHERE_INSIDE);
+
+  // One sphere per tree depth: every leaf at a depth has the same size. They are built here rather than
+  // taken from the geometry cache, so each is bounded once before any object shares it.
+  std::vector<std::shared_ptr<coal::Sphere>> spheres(octree.getTreeDepth() + 1);
+  int leaf_index = 0;
+  for (auto it = octree.begin(static_cast<unsigned char>(octree.getTreeDepth())), end = octree.end(); it != end; ++it)
+  {
+    if (it->getOccupancy() < occupancy_threshold)
+      continue;
+
+    auto& sphere = spheres.at(it.getDepth());
+    if (sphere == nullptr)
+    {
+      const double half = it.getSize() / 2.0;
+      sphere = std::make_shared<coal::Sphere>(inside ? half : std::sqrt(2.0 * half * half));
+      sphere->computeLocalAABB();
+    }
+    addCollisionObject(shape_index, sphere, leaf_index++, Eigen::Vector3d(it.getX(), it.getY(), it.getZ()));
   }
 }
 
@@ -1393,12 +1445,12 @@ void CollisionObjectWrapperBase::setCollisionObjectsTransform(const Eigen::Isome
     const auto& local = shape_poses_[static_cast<std::size_t>(co->getShapeIndex())];
     if (local.linear().isIdentity())
     {
-      co->setTransform(coal::Transform3s(pose.linear(), pose * local.translation()));
+      co->setTransform(coal::Transform3s(pose.linear(), pose * (local.translation() + co->getLocalOffset())));
     }
     else
     {
       auto tf = pose * local;
-      co->setTransform(coal::Transform3s(tf.linear(), tf.translation()));
+      co->setTransform(coal::Transform3s(tf.linear(), tf * co->getLocalOffset()));
     }
     co->updateAABB();  // This a tesseract function that updates the aabb to take into account contact distance
   }
@@ -1827,10 +1879,13 @@ CastCOW::Ptr makeCastCollisionObject(const COW::Ptr& cow, bool build_swept, bool
       cast_co->setContactDistanceThreshold(co->getContactDistanceThreshold());
       cast_co->setUserData(owner);
 
-      // Store everything
+      // Store everything. An expanded geometry's object (a sphere octree's leaf) sits at its own offset in
+      // the geometry; the cast object gets a pose of its own, so the offset moves into that pose.
+      Eigen::Isometry3d shape_pose = current_shape_poses[old_shape_index];
+      shape_pose.translation() = shape_pose * co->getLocalOffset();
       new_collision_objects.push_back(cast_co);
       new_shapes.push_back(current_shapes[old_shape_index]);
-      new_shape_poses.push_back(current_shape_poses[old_shape_index]);
+      new_shape_poses.push_back(shape_pose);
     }
     else if (auto octree_geo = std::dynamic_pointer_cast<coal::OcTree>(geo); octree_geo != nullptr)
     {

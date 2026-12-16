@@ -89,6 +89,7 @@ add_gtest(${PROJECT_NAME}_coal_casthullshape_behavior_unit coal/coal_casthullsha
 add_gtest(${PROJECT_NAME}_coal_cache_pair_unit coal/coal_cache_pair_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_collision_geometry_cache_unit coal/coal_collision_geometry_cache_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_utils_shape_conversion_unit coal/coal_utils_shape_conversion_unit.cpp)
+add_gtest(${PROJECT_NAME}_coal_geometry_support_unit coal/coal_geometry_support_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_collision_object_wrapper_unit coal/coal_collision_object_wrapper_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_vs_bullet_convex_cast_unit coal/coal_vs_bullet_convex_cast_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_cast_octree_leaf_seed_unit coal/coal_cast_octree_leaf_seed_unit.cpp)

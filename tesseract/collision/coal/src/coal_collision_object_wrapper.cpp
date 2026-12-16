@@ -62,4 +62,8 @@ void CoalCollisionObjectWrapper::setSourceSubshapeIndex(int index) { source_subs
 
 int CoalCollisionObjectWrapper::getSourceSubshapeIndex() const { return source_subshape_index_; }
 
+void CoalCollisionObjectWrapper::setLocalOffset(const Eigen::Vector3d& offset) { local_offset_ = offset; }
+
+const Eigen::Vector3d& CoalCollisionObjectWrapper::getLocalOffset() const { return local_offset_; }
+
 }  // namespace tesseract::collision::tesseract_collision_coal

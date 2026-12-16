@@ -27,6 +27,7 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <coal/collision_object.h>
+#include <Eigen/Core>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 namespace tesseract::collision::tesseract_collision_coal
@@ -110,6 +111,22 @@ public:
    */
   int getSourceSubshapeIndex() const;
 
+  /**
+   * @brief Set where this object sits in its source geometry's frame.
+   *
+   * Zero unless one input geometry is expanded into several collision objects at different places,
+   * such as the leaves of a sphere octree. The object's world transform is the link pose, then the
+   * geometry's pose, then this translation.
+   * @param offset The translation in the source geometry's frame.
+   */
+  void setLocalOffset(const Eigen::Vector3d& offset);
+
+  /**
+   * @brief Get where this object sits in its source geometry's frame (zero for most objects).
+   * @return The translation in the source geometry's frame.
+   */
+  const Eigen::Vector3d& getLocalOffset() const;
+
 protected:
   double contact_distance_{ 0 }; /**< @brief The contact distance threshold. */
 
@@ -121,6 +138,9 @@ protected:
 
   /** @brief The source primitive index used when reporting contact subshape ids. */
   int source_subshape_index_{ -1 };
+
+  /** @brief The translation of this object in its source geometry's frame. */
+  Eigen::Vector3d local_offset_{ Eigen::Vector3d::Zero() };
 };
 
 }  // namespace tesseract::collision::tesseract_collision_coal

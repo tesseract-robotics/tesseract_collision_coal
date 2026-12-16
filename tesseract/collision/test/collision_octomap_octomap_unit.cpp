@@ -55,7 +55,7 @@ TEST(TesseractCollisionUnit, BulletContinuousBVHCollisionOctomapOctomapUnit)  //
                       tesseract::geometry::OctreeSubType::SPHERE_INSIDE);
 }
 
-// ---- Coal: BOX vs BOX (only subtype supported by Coal) ----
+// ---- Coal: BOX vs BOX ----
 
 TEST(TesseractCollisionUnit, CoalDiscreteBVHCollisionOctomapOctomapUnit)  // NOLINT
 {
@@ -67,6 +67,26 @@ TEST(TesseractCollisionUnit, CoalContinuousBVHCollisionOctomapOctomapUnit)  // N
 {
   tesseract_collision_coal::CoalCastBVHManager checker;
   test_suite::runTest(checker, 0.2, tesseract::geometry::OctreeSubType::BOX, tesseract::geometry::OctreeSubType::BOX);
+}
+
+// ---- Coal: SPHERE_OUTSIDE vs SPHERE_INSIDE, Bullet's expectation ----
+
+TEST(TesseractCollisionUnit, CoalDiscreteBVHCollisionOctomapSphereOctomapUnit)  // NOLINT
+{
+  tesseract_collision_coal::CoalDiscreteBVHManager checker;
+  test_suite::runTest(checker,
+                      -0.0071,
+                      tesseract::geometry::OctreeSubType::SPHERE_OUTSIDE,
+                      tesseract::geometry::OctreeSubType::SPHERE_INSIDE);
+}
+
+TEST(TesseractCollisionUnit, CoalContinuousBVHCollisionOctomapSphereOctomapUnit)  // NOLINT
+{
+  tesseract_collision_coal::CoalCastBVHManager checker;
+  test_suite::runTest(checker,
+                      -0.0071,
+                      tesseract::geometry::OctreeSubType::SPHERE_OUTSIDE,
+                      tesseract::geometry::OctreeSubType::SPHERE_INSIDE);
 }
 
 int main(int argc, char** argv)
