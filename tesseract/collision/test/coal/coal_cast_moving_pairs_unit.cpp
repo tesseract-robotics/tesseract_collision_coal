@@ -803,12 +803,10 @@ TEST(CoalCastMovingPairsUnit, ContactAtTheEndOfTheSweepLiesOnTheEndPoses)  // NO
   EXPECT_NEAR(on_b.x(), -0.5 * BOX, 1e-5);
   EXPECT_LE(std::abs(on_b.y()), (0.5 * BOX) + 1e-9);
 
-  // A contact pinned to the end reports the end-pose point through the start pose: the centre of each
-  // facing face, once the start pose is applied and the end pose taken back out.
-  const Eigen::Vector3d face_of_a = a_end.inverse() * (contact.transform[a] * contact.nearest_points_local[a]);
-  const Eigen::Vector3d face_of_b = b_end.inverse() * (contact.transform[b] * contact.nearest_points_local[b]);
-  EXPECT_LT((face_of_a - Eigen::Vector3d(0.5 * BOX, 0.0, 0.0)).norm(), 1e-6);
-  EXPECT_LT((face_of_b - Eigen::Vector3d(-0.5 * BOX, 0.0, 0.0)).norm(), 1e-6);
+  // A contact pinned to the end reports each link's world point through its start pose: the start pose
+  // times the local point is the world point, on the facing face of the end pose.
+  EXPECT_LT((contact.transform[a] * contact.nearest_points_local[a] - contact.nearest_points[a]).norm(), 1e-9);
+  EXPECT_LT((contact.transform[b] * contact.nearest_points_local[b] - contact.nearest_points[b]).norm(), 1e-9);
 }
 
 TEST(CoalCastMovingPairsUnit, ArcCompensationFollowsTheRelativeTurn)  // NOLINT
@@ -970,9 +968,9 @@ TEST(CoalCastMovingPairsUnit, PairWithAStillLinkReportsWhatAStaticPartnerDoes)  
   // either. The boxes are equal, so the names decide: "c" sorts before "m" and is held, "z" after it and is
   // swept.
   //
-  // The two runs solve the same problem from cast transforms that agree to rounding, and take most points
-  // from the same box corners; only the static link's point is the narrowphase witness itself. So they agree
-  // to the narrowphase's convergence tolerance, 1e-6, in a scene whose lengths are 0.1 to 1.
+  // The two runs solve the same problem from cast transforms that agree to rounding, and the contact is
+  // pinned to one end, so every local point is a narrowphase witness, here a box corner. So they agree to the
+  // narrowphase's convergence tolerance, 1e-6, in a scene whose lengths are 0.1 to 1.
   const double tolerance = 1e-6;
   for (const bool approaching : { true, false })
   {
