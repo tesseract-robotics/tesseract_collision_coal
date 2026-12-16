@@ -34,9 +34,9 @@ CollisionShapePtr makeMeshSphere()
 }  // namespace
 
 /**
- * @brief A mesh has no swept form, so it can only be a static target. The cast manager collides a static
- * link through its regular wrapper, so the link is representable as long as its cast wrapper stays
- * deferred; promoting it to active is still an error.
+ * @brief A mesh has no swept form. The cast manager collides it through its regular wrapper, whether the
+ * link is static or active, so the link is representable as long as its cast wrapper stays deferred; a
+ * sweep of it is still an error.
  */
 class StaticMeshCastUnit : public ::testing::Test
 {
@@ -67,24 +67,26 @@ TEST_F(StaticMeshCastUnit, StaticMeshCastWrapperIsDeferred)  // NOLINT
   EXPECT_EQ(cast_cow->getCollisionObjects()[0]->collisionGeometryPtr()->getNodeType(), coal::BV_OBBRSS);
 }
 
-TEST_F(StaticMeshCastUnit, PromotingMeshLinkThrows)  // NOLINT
+TEST_F(StaticMeshCastUnit, PromotingMeshLinkKeepsItUncast)  // NOLINT
 {
-  // The swept-side limitation is unchanged: a mesh still has no castable form.
-  EXPECT_THROW(checker_.setActiveCollisionObjects({ "mesh_link" }), std::runtime_error);  // NOLINT
+  // A mesh still has no castable form: promoting it leaves its cast wrapper deferred.
+  EXPECT_NO_THROW(checker_.setActiveCollisionObjects({ "mesh_link" }));  // NOLINT
+  EXPECT_TRUE(castCowNeedsSweptBuild(*checker_.getCastCollisionObject("mesh_link")));
 }
 
-TEST_F(StaticMeshCastUnit, AddingAMeshLinkThatIsAlreadyActiveThrows)  // NOLINT
+TEST_F(StaticMeshCastUnit, AddingAMeshLinkThatIsAlreadyActiveKeepsItUncast)  // NOLINT
 {
   // The other public entry point that promotes a link. addCollisionObject applies the active set to the
-  // link it has just added, so a mesh named active before it is added throws from the add rather than
-  // from setActiveCollisionObjects. Naming a link that does not exist yet is what puts the two in that
+  // link it has just added, so a mesh named active before it is added is promoted by the add rather than
+  // by setActiveCollisionObjects. Naming a link that does not exist yet is what puts the two in that
   // order.
   checker_.setActiveCollisionObjects({ "sphere_link", "second_mesh_link" });
 
   CollisionShapesConst shapes{ makeMeshSphere() };
   const tesseract::common::VectorIsometry3d poses{ Eigen::Isometry3d::Identity() };
 
-  EXPECT_THROW(checker_.addCollisionObject("second_mesh_link", 0, shapes, poses), std::runtime_error);  // NOLINT
+  EXPECT_NO_THROW(checker_.addCollisionObject("second_mesh_link", 0, shapes, poses));  // NOLINT
+  EXPECT_TRUE(castCowNeedsSweptBuild(*checker_.getCastCollisionObject("second_mesh_link")));
 }
 
 TEST_F(StaticMeshCastUnit, SweepIntoStaticMeshReportsContact)  // NOLINT
