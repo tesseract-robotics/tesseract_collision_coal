@@ -1009,6 +1009,9 @@ static void populatePairSweepFields(ContactResult& contact, const PairSweep& pai
  * wrapper, and its cast wrapper joins no broadphase, so it never surfaces here as o1/o2. The dynamic_cast
  * below is what tells a swept object from the regular one it may be paired with, and the wrapper is read
  * as a cast wrapper only behind it.
+ * An active link with no swept form (a mesh) is collided through its regular wrapper, unswept, and
+ * reaches here with its own geometry: the dynamic_cast skips that side, leaving its continuous fields at
+ * their defaults.
  */
 void populateContinuousCollisionFields(ContactResult& contact,
                                        const coal::CollisionObject* o1,
@@ -1641,8 +1644,9 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
   {
     if (isKinematic(*cow))
     {
-      // This link was dynamic but is now static: unregister cast from dynamic, register raw in static.
-      for (const auto& co : cast_cow->getCollisionObjects())
+      // This link was dynamic but is now static: unregister whichever wrapper the dynamic tree holds (the
+      // cast one, or the regular one for a link with no swept form), register raw in static.
+      for (const auto& co : dynamicBroadphaseObjects(*cow, *cast_cow))
         dynamic_manager->unregisterObject(co.get());
 
       for (const auto& co : reg_objects)
@@ -1653,7 +1657,19 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
   }
   else
   {
-    if (isStatic(*cow))
+    if (isStatic(*cow) && !hasSweptForm(*cow))
+    {
+      // Static -> kinematic for a link Coal cannot sweep (a mesh): the cast wrapper stays deferred and the
+      // regular objects move to the dynamic tree, where the link is collided at its one pose, unswept. A
+      // cast transform on it is refused (CoalCastBVHManager). Nothing about the regular wrapper's pose or
+      // AABB changes, so its cached GJK guesses stay valid.
+      for (const auto& co : reg_objects)
+        static_manager->unregisterObject(co.get());
+
+      for (const auto& co : reg_objects)
+        dynamic_manager->registerObject(co.get());
+    }
+    else if (isStatic(*cow))
     {
       // Static -> kinematic: build the deferred cast shapes, then swap broadphases.
       //
@@ -1685,6 +1701,31 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
 
   applyCollisionFilterMask(*cow);
   applyCollisionFilterMask(*cast_cow);
+}
+
+/// The classification makeCastCollisionObject builds by: a shape is wrapped in a CastHullShape, an octree is
+/// expanded into castable boxes, and anything else (a mesh, a height field) has no swept form. A plane is a
+/// shape here, so promoting a plane link still reaches makeCastCollisionObject's refusal rather than going
+/// active uncast.
+static bool hasSweptForm(const coal::CollisionGeometry& geometry)
+{
+  return dynamic_cast<const coal::ShapeBase*>(&geometry) != nullptr ||
+         dynamic_cast<const coal::OcTree*>(&geometry) != nullptr;
+}
+
+bool hasSweptForm(const CollisionObjectWrapper& cow)
+{
+  const auto& objects = cow.getCollisionObjects();
+  return std::all_of(objects.begin(), objects.end(), [](const CollisionObjectPtr& co) {
+    return hasSweptForm(*co->collisionGeometryPtr());
+  });
+}
+
+void throwNoSweptForm(const tesseract::common::LinkId& id)
+{
+  throw std::runtime_error("Link '" + id.name() +
+                           "': I can only continuous collision check convex shapes, compound shapes made "
+                           "of convex shapes, and octree boxes");
 }
 
 bool CastCollisionObjectWrapper::setSweep(const Eigen::Isometry3d& pose1, const Eigen::Isometry3d& pose2)
@@ -1892,9 +1933,7 @@ CastCOW::Ptr makeCastCollisionObject(const COW::Ptr& cow, bool build_swept, bool
     }
     else
     {
-      throw std::runtime_error("Link '" + cow->getLinkId().name() +
-                               "': I can only continuous collision check convex shapes, compound shapes made "
-                               "of convex shapes, and octree boxes");
+      throwNoSweptForm(cow->getLinkId());
     }
   }
 
