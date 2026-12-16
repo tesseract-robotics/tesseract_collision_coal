@@ -844,6 +844,54 @@ static void writePairSweep(CastHullShape& hull,
   hull.updateCastTransform(cast_tf);
 }
 
+/// The largest turn, in radians, of a point at a swept shape's bound radius about an axis through the shape
+/// that a single pair hull is trusted with: an eighth of a turn. A pair hull holds the straight path between
+/// the swept shape's two end poses, which reads too near on the inside of the arc the shape follows about the
+/// axis of the pair's relative turn, by up to that arc's sagitta: the shape's reach from the axis times
+/// `1 - cos(turn / 2)`. A pair sweep is split into parts until each part's sagitta is no more than that of a
+/// point at the shape's bound radius turning by this angle, `1 - cos(pi / 8)`, or 7.6%, of the bound radius. A
+/// shape that turns about an axis through itself by no more than this angle is therefore never split, and a
+/// turn is split only once the hull would misread it by a sizeable share of the shape's own size.
+constexpr double kPairSweepMaxPartTurn = static_cast<double>(EIGEN_PI) / 4.0;
+
+/// The part of a swept shape's bound radius that a part of a pair sweep may bend from its arc; see
+/// kPairSweepMaxPartTurn.
+static const double kPairSweepPartSagittaRatio = 1.0 - std::cos(kPairSweepMaxPartTurn / 2.0);
+
+/**
+ * @brief The number of parts a pair sweep is collided in: one, unless its relative turn bends the swept shape's
+ * path from the hull by more than kPairSweepMaxPartTurn allows, and then the fewest that each bend by no more.
+ *
+ * Read from the whole sweep's screw axis, the axis computeDArc measures the shape's reach from. A turn too
+ * small to bend the path by rounding costs one trace.
+ *
+ * @param hull The pair hull, read for its shape
+ * @param motion The world-frame motion of the swept link relative to the held one, as PairSweep::motion
+ * @param shape_tf The swept shape's world pose at the start of the sweep
+ */
+static int pairSweepParts(const CastHullShape& hull, const Eigen::Isometry3d& motion, const coal::Transform3s& shape_tf)
+{
+  const coal::Transform3s motion_tf(motion.linear(), motion.translation());
+  const coal::Transform3s cast_tf = shape_tf.inverseTimes(motion_tf * shape_tf);
+  const DArcScalars scalars = computeDArcScalars(cast_tf);
+  if (scalars.sagitta_factor == 0.0)
+    return 1;
+
+  const double bound = kPairSweepPartSagittaRatio * hull.getShapeBoundRadius();
+  const double sagitta = computeDArc(cast_tf, *hull.getUnderlyingShape(), scalars);
+  // A shape of no size has no bound to hold its parts to; it is collided whole, as a point's chord.
+  if (sagitta <= bound || bound <= 0.0)
+    return 1;
+
+  // The sagitta is the reach times the sagitta factor, `1 - cos(turn / 2)`. A part turning by `turn / n` bends
+  // by the reach times `1 - cos(turn / (2 n))`, which is within the bound once `turn / (2 n)` is within
+  // `acos(1 - bound / reach)`: the reach is at least the shape's bound radius, so the ratio is below one.
+  const double reach = sagitta / scalars.sagitta_factor;
+  const double half_turn = std::acos(1.0 - scalars.sagitta_factor);
+  const double part_half_turn = std::acos(1.0 - bound / reach);
+  return static_cast<int>(std::ceil(half_turn / part_half_turn));
+}
+
 /// The point of @p shape that a contact with outward normal @p normal_local rests on: its support along
 /// the normal, averaged over the supporting face when there is one.
 static coal::Vec3s restingPoint(const coal::ShapeBase& shape, const coal::Vec3s& normal_local, int hint, bool use_flat)
@@ -934,6 +982,50 @@ static Eigen::Vector3d pairWitnessInLinkFrame(const SweepWitness& w,
 }
 
 /**
+ * @brief Where the swept link of @p pair is a fraction @p t of the way through its sweep, in the world in which
+ * the held link never leaves its start pose: PairSweep::motion at 1, and between, that share of its screw
+ * motion, turning by that share of its turn about its screw axis and sliding by that share of its slide along it.
+ *
+ * The screw is the path a pair hull's own sweep stands for and that computeDArc measures: the arc about the axis
+ * of the relative turn, which is the swept link's path where one joint joins the two links. The links' own
+ * displacements are not interpolated and composed instead: where the held link turns, each link's origin moves
+ * on its own straight line, and their difference cuts across the held link's turn, which a joint between them
+ * never does.
+ */
+static Eigen::Isometry3d relativeMotionAt(const PairSweep& pair, double t)
+{
+  if (t >= 1.0)
+    return pair.motion;
+
+  const Eigen::AngleAxisd turn(pair.motion.linear());
+  const Eigen::Vector3d& axis = turn.axis();
+  const Eigen::Vector3d& translation = pair.motion.translation();
+  const Eigen::Vector3d slide = translation.dot(axis) * axis;
+  // The point of the screw axis nearest the origin, which the turn leaves where it is:
+  // (I - R) c = t_perp, solved as c = t_perp / 2 + cot(turn / 2) (axis x t_perp) / 2. Only a sweep that turns is
+  // split, so the angle is not zero.
+  const Eigen::Vector3d perpendicular = translation - slide;
+  const Eigen::Vector3d centre = 0.5 * perpendicular + 0.5 * axis.cross(perpendicular) / std::tan(0.5 * turn.angle());
+
+  Eigen::Isometry3d part{ Eigen::Isometry3d::Identity() };
+  part.linear() = Eigen::AngleAxisd(t * turn.angle(), axis).toRotationMatrix();
+  part.translation() = centre - part.linear() * centre + t * slide;
+  return part;
+}
+
+/// The stretch of a pair sweep one query of the pair collides: the whole of it, or one part of a sweep that
+/// pairSweepParts splits. Its poses are in the world in which the held link never leaves its start pose.
+struct PairSweepPart
+{
+  /// Where the swept link is at the part's start, relative to where it starts the sweep.
+  Eigen::Isometry3d start{ Eigen::Isometry3d::Identity() };
+  /// The world-frame motion that takes the swept link from the part's start to its end.
+  Eigen::Isometry3d motion{ Eigen::Isometry3d::Identity() };
+  double t0{ 0.0 };  ///< The part's start, as a fraction of the sweep.
+  double t1{ 1.0 };  ///< The part's end, as a fraction of the sweep.
+};
+
+/**
  * @brief Populate the continuous collision fields of a contact between two swept objects collided through
  * a pair hull.
  *
@@ -945,10 +1037,19 @@ static Eigen::Vector3d pairWitnessInLinkFrame(const SweepWitness& w,
  * normal are carried to where that link is at the contact time; the swept link is there with it, to the
  * accuracy of the hull.
  *
+ * The contact is located on the stretch of the sweep @p part that the query collided. Its time is that
+ * stretch's share of the sweep, and a contact pinned to an end of a part that is not an end of the sweep lies
+ * between the sweep's ends.
+ *
+ * @param part The stretch of the sweep the pair hull held for the query
  * @param held_hint The support vertex the narrowphase ended on for the held shape
  * @param use_flat Scan every vertex for a support instead of climbing from a hint
  */
-static void populatePairSweepFields(ContactResult& contact, const PairSweep& pair, int held_hint, bool use_flat)
+static void populatePairSweepFields(ContactResult& contact,
+                                    const PairSweep& pair,
+                                    const PairSweepPart& part,
+                                    int held_hint,
+                                    bool use_flat)
 {
   contact.cc_transform[pair.held_slot] = pair.held->getSweepEndTransform();
   contact.cc_transform[pair.swept_slot] = pair.swept->getSweepEndTransform();
@@ -956,19 +1057,24 @@ static void populatePairSweepFields(ContactResult& contact, const PairSweep& pai
   // contact.normal points from slot 0 to slot 1.
   const coal::Vec3s swept_to_held = (pair.swept_slot == 0) ? coal::Vec3s(contact.normal) : coal::Vec3s(-contact.normal);
 
-  // The swept shape's two poses in the frame the query ran in, where the held link never leaves its start
-  // pose.
+  // The swept shape's two poses over the part in the frame the query ran in, where the held link never leaves
+  // its start pose.
   const Eigen::Isometry3d& swept_tf0 = pair.swept->getCollisionObjectsTransform();
   const Eigen::Isometry3d swept_shape_tf0 = toIsometry(pair.swept_object->getTransform());
-  const Eigen::Isometry3d swept_shape_tf1 = pair.motion * swept_shape_tf0;
-  const SweepWitness swept_witness = locateOnSweep(*pair.hull,
-                                                   swept_shape_tf0,
-                                                   swept_shape_tf1,
-                                                   swept_tf0.translation(),
-                                                   pair.motion * swept_tf0.translation(),
-                                                   swept_to_held,
-                                                   contact.nearest_points[pair.swept_slot],
-                                                   use_flat);
+  const Eigen::Isometry3d part_shape_tf0 = part.start * swept_shape_tf0;
+  const Eigen::Vector3d part_origin0 = part.start * swept_tf0.translation();
+  SweepWitness swept_witness = locateOnSweep(*pair.hull,
+                                             part_shape_tf0,
+                                             part.motion * part_shape_tf0,
+                                             part_origin0,
+                                             part.motion * part_origin0,
+                                             swept_to_held,
+                                             contact.nearest_points[pair.swept_slot],
+                                             use_flat);
+  swept_witness.cc_time = part.t0 + (part.t1 - part.t0) * swept_witness.cc_time;
+  if ((swept_witness.cc_type == ContinuousCollisionType::CCType_Time0 && part.t0 > 0.0) ||
+      (swept_witness.cc_type == ContinuousCollisionType::CCType_Time1 && part.t1 < 1.0))
+    swept_witness.cc_type = ContinuousCollisionType::CCType_Between;
 
   contact.cc_time = { swept_witness.cc_time, swept_witness.cc_time };
   contact.cc_type = { swept_witness.cc_type, swept_witness.cc_type };
@@ -1148,6 +1254,74 @@ static CollisionCacheEntry makeCacheEntry(const coal::CollisionObject& co1,
   return entry;
 }
 
+/**
+ * @brief Collide a pair whose sweep pairSweepParts splits into @p parts, one part at a time.
+ *
+ * Each part sweeps the swept shape from where the relative motion has it at the part's start to where it has
+ * it at the part's end, through the pair hull, against the held shape at its start pose. @p result is left
+ * holding the result of the part with the nearest contact, or of the last part where none has one, and the
+ * pair hull the sweep of that part, on which the contact's fields are located.
+ *
+ * @return The part @p result holds
+ */
+static PairSweepPart collidePairSweepParts(CollisionCacheEntry& entry,
+                                           const PairSweep& pair,
+                                           int parts,
+                                           const coal::CollisionObject& co1,
+                                           const coal::CollisionObject& co2,
+                                           coal::CollisionResult& result)
+{
+  const coal::Transform3s& swept_shape_tf = pair.swept_object->getTransform();
+  const bool d_arc_compensation = pair.swept->getDArcCompensation();
+
+  static const coal::CollisionResult new_part_result;
+  PairSweepPart nearest;
+  bool found = false;
+  coal::CollisionResult part_result;
+  PairSweepPart part;
+  Eigen::Isometry3d end{ Eigen::Isometry3d::Identity() };
+  for (int k = 0; k < parts; ++k)
+  {
+    // Each part starts at the pose the last one ended on, so the parts cover the sweep without a gap.
+    part.t0 = static_cast<double>(k) / static_cast<double>(parts);
+    part.t1 = static_cast<double>(k + 1) / static_cast<double>(parts);
+    part.start = end;
+    end = relativeMotionAt(pair, part.t1);
+    part.motion = end * part.start.inverse();
+
+    const coal::Transform3s part_tf = coal::Transform3s(part.start.linear(), part.start.translation()) * swept_shape_tf;
+    writePairSweep(*entry.pair_hull, part.motion, part_tf, d_arc_compensation);
+    // As collide resets its result: a copy of a const one, not clear(), which keeps the last part's guesses.
+    part_result = new_part_result;
+    entry.functor(entry.sweeps_first ? part_tf : co1.getTransform(),
+                  entry.sweeps_first ? co2.getTransform() : part_tf,
+                  entry.request,
+                  part_result);
+
+    if (part_result.isCollision() &&
+        (!found || part_result.getContact(0).penetration_depth < result.getContact(0).penetration_depth))
+    {
+      result = part_result;
+      nearest = part;
+      found = true;
+    }
+  }
+
+  if (!found)
+  {
+    // The last part's guesses are the warm start the caller caches.
+    result = part_result;
+    return part;
+  }
+
+  // The hull holds the last part's sweep; the contact is located on the nearest one's.
+  writePairSweep(*entry.pair_hull,
+                 nearest.motion,
+                 coal::Transform3s(nearest.start.linear(), nearest.start.translation()) * swept_shape_tf,
+                 d_arc_compensation);
+  return nearest;
+}
+
 bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject* o2)
 {
   if (cdata->done)
@@ -1212,6 +1386,8 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
 
   // Every pair without a pair hull pays this test and nothing else.
   std::optional<PairSweep> pair;
+  PairSweepPart part;
+  int parts = 1;
   if (entry.pair_hull != nullptr)
   {
     // Both objects hold a CastHullShape, which only a cast wrapper owns: makeCastCollisionObject is the one
@@ -1222,8 +1398,11 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
                  static_cast<const CastCollisionObjectWrapper*>(cow1),
                  static_cast<const CastCollisionObjectWrapper*>(cow2),
                  pair_swapped);
-    writePairSweep(
-        *entry.pair_hull, pair->motion, pair->swept_object->getTransform(), pair->swept->getDArcCompensation());
+    parts = pairSweepParts(*entry.pair_hull, pair->motion, pair->swept_object->getTransform());
+    part.motion = pair->motion;
+    if (parts == 1)
+      writePairSweep(
+          *entry.pair_hull, pair->motion, pair->swept_object->getTransform(), pair->swept->getDArcCompensation());
   }
 
   // Reset to a new result by copying from a const one: a copy keeps the contacts' capacity, where a move would
@@ -1232,7 +1411,10 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
   col_result = new_col_result;
 
   // Both objects sit at their start poses: a swept pair's motion is all in its hull.
-  entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
+  if (parts > 1)
+    part = collidePairSweepParts(entry, *pair, parts, *co1, *co2, col_result);
+  else
+    entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
 
   // Warm-start: cache the GJK/EPA result for the next call on this pair.
   // The cached separating direction (NoCollision) or penetration vector (EPA)
@@ -1307,7 +1489,7 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
       // The functor's objects are in the cache key's order, so the held one is its second when the first is
       // swept.
       const int held_hint = col_result.cached_support_func_guess[entry.sweeps_first ? 1 : 0];
-      populatePairSweepFields(contact, *pair, held_hint, use_flat);
+      populatePairSweepFields(contact, *pair, part, held_hint, use_flat);
     }
     else if (entry.is_cast)
     {

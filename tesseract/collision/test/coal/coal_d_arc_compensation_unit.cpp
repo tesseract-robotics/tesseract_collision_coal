@@ -402,7 +402,9 @@ TEST(CoalDArcCompensationUnit, MissedCollisionCaught)  // NOLINT
     tesseract::common::VectorIsometry3d obs_poses = { Eigen::Isometry3d::Identity() };
 
     checker->addCollisionObject("obstacle", 0, obs_shapes, obs_poses, true);
-    checker->setActiveCollisionObjects({ "link_a", "obstacle" });
+    // The obstacle is static, so link_a is collided through its own hull, the chord this test is about: an
+    // active pair would go through the split relative sweep, which follows the arc and finds the contact.
+    checker->setActiveCollisionObjects({ "link_a" });
 
     // Place obstacle at its world position
     Eigen::Isometry3d world_obs_pose = Eigen::Isometry3d::Identity();
