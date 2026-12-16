@@ -43,12 +43,14 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <boost/functional/hash.hpp>
 #include <coal/broadphase/broadphase_collision_manager.h>
 #include <coal/collision.h>
+#include <coal/distance.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/collision/types.h>
@@ -93,6 +95,9 @@ struct CollisionCacheEntry
   CastHullShape* pair_hull{ nullptr };
   /// The geometry the functor collides as its first object.
   const coal::CollisionGeometry* first_geometry{ nullptr };
+  /// Set at creation for a pair of one mesh and one shape under ClosestQuery::DISTANCE, empty for every other
+  /// pair. CollisionCallback::collide decides per query whether to use it.
+  std::optional<coal::ComputeDistance> distance_functor{};
 };
 
 /** @brief Cache mapping collision object pairs to their precomputed collision functor and warm-start state */
@@ -113,6 +118,23 @@ inline constexpr bool kDefaultDArcCompensation = false;
 /// two links' own swept hulls. CoalCastBVHManager states what each misreads. Only used by the cast
 /// (continuous) manager. Configurable via the plugin YAML config key `relative_cast`.
 inline constexpr bool kDefaultRelativeCast = true;
+
+/** @brief How a CLOSEST request is answered on a pair of one mesh and one shape. Every other request and every
+ *  other pair is collided, and so is a CLOSEST request with a validator (ContactRequest::is_valid) or a
+ *  negative margin. */
+enum class ClosestQuery : std::uint8_t
+{
+  /// coal::collide: every triangle within the margin is a contact, and the nearest is kept
+  COLLIDE,
+  /// coal::distance, bounded at the margin: the search skips whatever is farther than the nearest triangle
+  /// found so far. A separated pair reads the same distance. A penetrating pair reports the first penetrating
+  /// triangle the search reaches, which need not be the deepest.
+  DISTANCE,
+};
+
+/// Default closest query setting. Used by both managers. Configurable via the plugin YAML config key
+/// `closest_query`.
+inline constexpr ClosestQuery kDefaultClosestQuery = ClosestQuery::COLLIDE;
 
 /** @brief Compute an AABB for a ShapeBase at transform tf, dispatching on getNodeType().
  *  Primitive shapes (Box, Sphere, Capsule, ...) use their exact analytic computeBV
@@ -554,12 +576,28 @@ bool needsCollisionCheck(const CollisionObjectWrapperBase* cd1,
                          const tesseract::common::LinkIdPair& pair,
                          const std::shared_ptr<const tesseract::common::ContactAllowedValidator>& validator);
 
+/**
+ * @brief The distance request that answers CLOSEST on a mesh-shape pair under ClosestQuery::DISTANCE
+ *
+ * It takes the GJK variant, convergence criterion and its type, tolerance and iteration limit of the pair's
+ * collision request, so that both queries solve a triangle alike. The initial guess is not taken over: the
+ * distance query starts from Coal's default guess, the collision query from the bounding volumes.
+ *
+ * @param collision_request The collision request of the same pair
+ * @param security_margin The pair's contact margin. The search is bounded at the margin plus the GJK tolerance,
+ * as the collision request is.
+ */
+coal::DistanceRequest makeClosestDistanceRequest(const coal::CollisionRequest& collision_request,
+                                                 double security_margin);
+
 struct ContactTestDataWrapper : ContactTestData
 {
   CollisionCacheMap* collision_cache{ nullptr };
   /// See kDefaultRelativeCast. Read when a pair's cache entry is made, so it must not change while
   /// collision_cache holds entries.
   bool relative_cast{ kDefaultRelativeCast };
+  /// See kDefaultClosestQuery. Read when a pair's cache entry is made, as relative_cast is.
+  ClosestQuery closest_query{ kDefaultClosestQuery };
 };
 
 // Disable warnings about non-virtual destructor for coal::CollisionCallBackBase
