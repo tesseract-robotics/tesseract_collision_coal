@@ -63,7 +63,13 @@ namespace tesseract::collision::tesseract_collision_coal
  * A static link's cast wrapper is deferred: it holds the link's own geometry and is built into
  * CastHullShapes only when the link goes kinematic. Because a static link is collided through its regular
  * wrapper, it may hold any geometry Coal can collide - a mesh, a raw octree - whether or not that geometry
- * has a swept form. Promoting a link whose geometry has no swept form throws.
+ * has a swept form.
+ *
+ * A link whose geometry has no swept form (a mesh) may still be active. Its cast wrapper then stays deferred
+ * and its regular wrapper is registered in the dynamic broadphase: it is collided at its one pose, unswept,
+ * against static and other active links, under the allowed-pair filter. Giving it a cast transform (two poses)
+ * throws, naming the link, and leaves the manager as it was. No mesh is ever swept: under relative cast such a
+ * link is never given a hull of relative motion, and the other link of its pair is collided through its own hull.
  *
  * Under relative cast, the default (see kDefaultRelativeCast), two kinematic links are not collided hull
  * against hull, which would report a contact wherever they pass through the same space at different times.
@@ -297,16 +303,25 @@ private:
   /** @brief This is used to store dynamic collision objects to update */
   std::vector<CollisionObjectRawPtr> dynamic_update_;
 
-  /** @brief Append a regular collision object wrapper to the static batch update vector.
+  /** @brief Append a regular collision object wrapper to the batch update vector of the tree that holds it.
    *
    *  static_manager_ holds the regular wrapper of a static link, dynamic_manager_ the cast wrapper of a
-   *  kinematic one, and updateCollisionObjectFilters keeps both wrappers' filter groups equal. Appending a
-   *  wrapper the broadphase does not hold would flush an object no tree contains. */
-  void appendRegularBroadphaseUpdate(COW& reg_cow);
+   *  kinematic one, or its regular wrapper when the link is active but uncast (isActiveUncast), and
+   *  updateCollisionObjectFilters keeps both wrappers' filter groups equal. Appending a wrapper the broadphase
+   *  does not hold would flush an object no tree contains. */
+  void appendRegularBroadphaseUpdate(COW& reg_cow, const CastCOW& cast_cow);
 
   /** @brief Append a cast collision object wrapper to the dynamic batch update vector.
    *  @see appendRegularBroadphaseUpdate for the registration rule both helpers encode. */
   void appendCastBroadphaseUpdate(CastCOW& cast_cow);
+
+  /** @brief Throw, naming the link, when a sweep between two distinct poses is asked of an active link with no
+   *  swept form. Callers run it over a whole batch before writing any of it, so a refusal changes nothing.
+   *
+   *  Two poses that are exactly equal ask for no sweep, and pass: the environment applies a state to a continuous
+   *  manager by passing each active link's one pose as both ends (the same object twice), so equality is exact,
+   *  bit for bit. A tolerance would also pass a small real motion and silently drop it. */
+  static void requireSweepable(const CastCOW& cast_cow, const Eigen::Isometry3d& pose1, const Eigen::Isometry3d& pose2);
 
   /** @brief Publish a link's new pose to its regular wrapper, and to the broadphase if it holds it.
    *
@@ -316,11 +331,21 @@ private:
    *
    *  @return Whether anything was rewritten, which is also what the caller's cast wrapper needs to know:
    *          whether the link moved is a property of the link, not of either wrapper. */
-  bool collectRegularTransformUpdate(COW& reg_cow, const Eigen::Isometry3d& pose);
+  bool collectRegularTransformUpdate(COW& reg_cow, const CastCOW& cast_cow, const Eigen::Isometry3d& pose);
 
   /** @brief Collect a single link's transform update into the batch update vectors.
    *  Bumps the COW's GJK generation counter whenever anything was rewritten. */
   void collectTransformUpdate(Link2COW::iterator it, const Eigen::Isometry3d& pose);
+
+  /** @brief Collect a single link's dual-pose update into the batch update vectors.
+   *
+   *  An active link with no swept form takes it as the single-pose update to @p pose1 and stays unswept;
+   *  requireSweepable has already refused it unless the two poses are equal. Every other link takes the cast
+   *  update.
+   *  @param cast_it Iterator into link2castcow_ for the link to update */
+  void collectDualPoseUpdate(Link2CastCOW::iterator cast_it,
+                             const Eigen::Isometry3d& pose1,
+                             const Eigen::Isometry3d& pose2);
 
   /** @brief Collect a single link's cast transform update into the batch update vectors.
    *  Updates cast shape swept volumes, world transforms, and appends to broadphase

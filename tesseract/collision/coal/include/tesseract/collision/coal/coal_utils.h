@@ -476,9 +476,12 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
  * @brief Update collision objects filters for continuous collision checking
  *
  * This is the only place a link changes between static and kinematic, and the swap registers the incoming
- * wrapper exactly as it stands. Promoting a link to kinematic therefore also brings its cast wrapper
- * current: the pose the regular wrapper has been carrying, no sweep, and a bumped GJK generation. A new
- * registration site must do the same, or the broadphase receives a link at wherever it used to be.
+ * wrapper exactly as it stands. Promoting a link to kinematic therefore also brings its cast wrapper current:
+ * the pose the regular wrapper has been carrying, no sweep, and a bumped GJK generation. A new registration site
+ * must do the same, or the broadphase receives a link at wherever it used to be.
+ *
+ * A link with no swept form (hasSweptForm) keeps its cast wrapper deferred when it goes kinematic: its regular
+ * objects, already current, move to the dynamic broadphase instead (isActiveUncast).
  *
  * @param active_ids Set of active collision object LinkIds
  * @param cow The regular collision object
@@ -539,6 +542,43 @@ inline bool castCowNeedsSweptBuild(const CastCollisionObjectWrapper& cast_cow)
     if (co->collisionGeometryPtr()->getNodeType() != coal::GEOM_CUSTOM)
       return true;
   return false;
+}
+
+/**
+ * @brief Check whether every collision object of a link has a swept form Coal can build: a convex shape (wrapped
+ * in a CastHullShape) or an octree (expanded into castable boxes). A mesh or a height field has none.
+ *
+ * This is the classification makeCastCollisionObject builds by, so a link for which it is false is one whose
+ * cast wrapper is never built: it stays deferred whether the link is static or active.
+ */
+bool hasSweptForm(const CollisionObjectWrapper& cow);
+
+/** @brief Throw the error for a sweep asked of a link whose geometry has no swept form, naming the link. */
+[[noreturn]] void throwNoSweptForm(const tesseract::common::LinkId& id);
+
+/**
+ * @brief Check whether a link is active but uncast: kinematic, with a cast wrapper that is still deferred.
+ *
+ * Promotion builds the cast wrapper of every link that has a swept form, so this holds exactly for an active link
+ * whose geometry has none (see hasSweptForm). Such a link is collided at its one pose through its regular
+ * wrapper, which is what the dynamic broadphase holds for it. A cast transform on it is an error.
+ *
+ * @param cast_cow The link's cast wrapper; its filter group always equals the regular wrapper's.
+ */
+inline bool isActiveUncast(const CastCollisionObjectWrapper& cast_cow)
+{
+  return isKinematic(cast_cow) && castCowNeedsSweptBuild(cast_cow);
+}
+
+/**
+ * @brief The collision objects a kinematic link has registered in the cast manager's dynamic broadphase: its cast
+ * wrapper's, or its regular wrapper's when it is active but uncast.
+ * @pre The link is kinematic.
+ */
+inline const std::vector<CollisionObjectPtr>& dynamicBroadphaseObjects(const CollisionObjectWrapper& cow,
+                                                                       const CastCollisionObjectWrapper& cast_cow)
+{
+  return isActiveUncast(cast_cow) ? cow.getCollisionObjects() : cast_cow.getCollisionObjects();
 }
 
 /**
