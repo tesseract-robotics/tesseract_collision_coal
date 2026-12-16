@@ -257,6 +257,18 @@ protected:
    *  @pre This wrapper holds no collision objects. */
   void cloneFrom(const CollisionObjectWrapper& other);
 
+  /**
+   * @brief Add a collision object for geometry @p shape_index, placed @p local_offset inside it.
+   * @param subshape_index The primitive index reported as the contact's subshape id, or -1 for none.
+   */
+  void addCollisionObject(std::size_t shape_index,
+                          const CollisionGeometryPtr& geometry,
+                          int subshape_index,
+                          const Eigen::Vector3d& local_offset);
+
+  /** @brief Add one sphere per occupied leaf of the sphere octree @p shape_index. */
+  void addSphereOctreeObjects(std::size_t shape_index);
+
   tesseract::common::LinkId link_id_;                             // id derived from name, also carries the name string
   int type_id_{ -1 };                                             // user defined type id
   Eigen::Isometry3d world_pose_{ Eigen::Isometry3d::Identity() }; /**< @brief Collision Object World Transformation */

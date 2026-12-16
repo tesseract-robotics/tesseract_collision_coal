@@ -76,7 +76,8 @@ TEST(CoalUtilsShapeConversionUnit, EmptyConvexMeshReturnsNullptr)  // NOLINT
 
 TEST(CoalUtilsShapeConversionUnit, SphereOctreeSubTypeReturnsNullptr)  // NOLINT
 {
-  // Coal collides octree cells only as boxes.
+  // A sphere octree has no single Coal shape: the collision object wrapper expands it into one sphere per
+  // occupied leaf (coal_geometry_support_unit.cpp).
   using tesseract::geometry::Octree;
   using tesseract::geometry::OctreeSubType;
   auto octomap = std::make_shared<octomap::OcTree>(0.1);
