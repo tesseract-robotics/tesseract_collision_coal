@@ -125,7 +125,8 @@ public:
 
   explicit CoalCastBVHManager(std::string name = "CoalCastBVHManager",
                               bool d_arc_compensation = kDefaultDArcCompensation,
-                              bool relative_cast = kDefaultRelativeCast);
+                              bool relative_cast = kDefaultRelativeCast,
+                              ClosestQuery closest_query = kDefaultClosestQuery);
   ~CoalCastBVHManager() override = default;
   CoalCastBVHManager(const CoalCastBVHManager&) = delete;
   CoalCastBVHManager& operator=(const CoalCastBVHManager&) = delete;
@@ -147,6 +148,9 @@ public:
   std::string getName() const override final;
 
   ContinuousContactManager::UPtr clone() const override final;
+
+  /** @brief How this manager answers CLOSEST on a mesh-shape pair; see kDefaultClosestQuery */
+  ClosestQuery getClosestQuery() const { return contact_test_data_.closest_query; }
 
   bool addCollisionObject(const tesseract::common::LinkId& id,
                           const int& mask_id,

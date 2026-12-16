@@ -1098,13 +1098,84 @@ bool pairSweepsFirst(coal::Scalar size1, coal::Scalar size2, const std::string& 
   return size1 < size2 || (!(size2 < size1) && link1 > link2);
 }
 
+coal::DistanceRequest makeClosestDistanceRequest(const coal::CollisionRequest& collision_request,
+                                                 double security_margin)
+{
+  coal::DistanceRequest request;
+  request.enable_signed_distance = true;
+  request.distance_upper_bound = security_margin + collision_request.gjk_tolerance;
+  request.gjk_variant = collision_request.gjk_variant;
+  request.gjk_convergence_criterion = collision_request.gjk_convergence_criterion;
+  request.gjk_convergence_criterion_type = collision_request.gjk_convergence_criterion_type;
+  request.gjk_tolerance = collision_request.gjk_tolerance;
+  request.gjk_max_iterations = collision_request.gjk_max_iterations;
+  return request;
+}
+
+/// True for a pair of one mesh and one shape, in either order: the pairs ClosestQuery::DISTANCE is about.
+static bool isMeshShapePair(const coal::CollisionGeometry& geometry1, const coal::CollisionGeometry& geometry2)
+{
+  const coal::OBJECT_TYPE type1 = geometry1.getObjectType();
+  const coal::OBJECT_TYPE type2 = geometry2.getObjectType();
+  return (type1 == coal::OT_BVH && type2 == coal::OT_GEOM) || (type1 == coal::OT_GEOM && type2 == coal::OT_BVH);
+}
+
+/**
+ * @brief Whether a distance functor can answer @p req on a mesh-shape pair, instead of the collision functor
+ *
+ * It finds one triangle, so it answers only a request that keeps one: CLOSEST, without a validator, which may
+ * refuse that triangle and accept the next. And it answers no negative margin: Coal's bounding-volume distances
+ * stop at zero, so under a negative bound its search would report every pair clear, however deep it penetrates.
+ */
+static bool isAnsweredByDistance(const ContactRequest& req, double security_margin)
+{
+  return req.type == ContactTestType::CLOSEST && req.is_valid == nullptr && security_margin >= 0.0;
+}
+
+/**
+ * @brief Find the nearest triangle of a mesh-shape pair with its distance functor, and add it to @p result as
+ * the one contact a collision query would have kept. Adds nothing when no triangle is within the margin.
+ *
+ * @param collision_request The pair's collision request, read for its solver settings and its margin
+ */
+static void collideByDistance(const coal::ComputeDistance& distance_functor,
+                              const coal::CollisionRequest& collision_request,
+                              const coal::CollisionObject& co1,
+                              const coal::CollisionObject& co2,
+                              coal::CollisionResult& result)
+{
+  const double security_margin = collision_request.security_margin;
+  coal::DistanceResult nearest;
+  distance_functor(
+      co1.getTransform(), co2.getTransform(), makeClosestDistanceRequest(collision_request, security_margin), nearest);
+
+  // b1 is unset when no triangle is nearer than the bound.
+  if (nearest.b1 == coal::DistanceResult::NONE || nearest.min_distance > security_margin)
+    return;
+
+  // For a pair with the shape first, Coal runs the query mesh first and puts the nearest points and the normal
+  // back in the order it was asked for, but not b1 and b2: the triangle is in b1 in either order.
+  const coal::CollisionGeometry* geometry1 = co1.collisionGeometryPtr();
+  const bool mesh_first = geometry1->getObjectType() == coal::OT_BVH;
+  const int no_subshape = coal::Contact::NONE;
+  result.addContact(coal::Contact(geometry1,
+                                  co2.collisionGeometryPtr(),
+                                  mesh_first ? nearest.b1 : no_subshape,
+                                  mesh_first ? no_subshape : nearest.b1,
+                                  nearest.nearest_points[0],
+                                  nearest.nearest_points[1],
+                                  nearest.normal,
+                                  nearest.min_distance));
+}
+
 /// Build the cache entry of a collision object pair. @p cow1 and @p cow2 are the wrappers of @p co1 and
-/// @p co2; @p relative_cast is ContactTestDataWrapper::relative_cast.
+/// @p co2; @p relative_cast and @p closest_query are those of ContactTestDataWrapper.
 static CollisionCacheEntry makeCacheEntry(const coal::CollisionObject& co1,
                                           const coal::CollisionObject& co2,
                                           const CollisionObjectWrapperBase& cow1,
                                           const CollisionObjectWrapperBase& cow2,
-                                          bool relative_cast)
+                                          bool relative_cast,
+                                          ClosestQuery closest_query)
 {
   const auto* hull1 = dynamic_cast<const CastHullShape*>(co1.collisionGeometryPtr());
   const auto* hull2 = dynamic_cast<const CastHullShape*>(co2.collisionGeometryPtr());
@@ -1145,6 +1216,9 @@ static CollisionCacheEntry makeCacheEntry(const coal::CollisionObject& co1,
   entry.pair_hull = pair_hull;
   entry.sweeps_first = sweeps_first;
   entry.first_geometry = geometry1;
+  // A mesh has no swept form, so a pair with one has no pair hull and these are the objects' own geometries.
+  if (closest_query == ClosestQuery::DISTANCE && isMeshShapePair(*geometry1, *geometry2))
+    entry.distance_functor.emplace(geometry1, geometry2);
   return entry;
 }
 
@@ -1181,7 +1255,9 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
 
   if (col_cache_it == cdata->collision_cache->end())
     col_cache_it =
-        cdata->collision_cache->try_emplace(object_pair, makeCacheEntry(*co1, *co2, *cow1, *cow2, cdata->relative_cast))
+        cdata->collision_cache
+            ->try_emplace(object_pair,
+                          makeCacheEntry(*co1, *co2, *cow1, *cow2, cdata->relative_cast, cdata->closest_query))
             .first;
 
   auto& entry = col_cache_it->second;
@@ -1232,7 +1308,10 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
   col_result = new_col_result;
 
   // Both objects sit at their start poses: a swept pair's motion is all in its hull.
-  entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
+  if (entry.distance_functor.has_value() && isAnsweredByDistance(cdata->req, security_margin))
+    collideByDistance(*entry.distance_functor, cached_request, *co1, *co2, col_result);
+  else
+    entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
 
   // Warm-start: cache the GJK/EPA result for the next call on this pair.
   // The cached separating direction (NoCollision) or penetration vector (EPA)

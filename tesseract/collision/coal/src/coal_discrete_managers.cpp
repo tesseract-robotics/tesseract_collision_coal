@@ -56,12 +56,13 @@ namespace tesseract::collision::tesseract_collision_coal
 static const CollisionShapesConst EMPTY_COLLISION_SHAPES_CONST;
 static const tesseract::common::VectorIsometry3d EMPTY_COLLISION_SHAPES_TRANSFORMS;
 
-CoalDiscreteBVHManager::CoalDiscreteBVHManager(std::string name) : name_(std::move(name))
+CoalDiscreteBVHManager::CoalDiscreteBVHManager(std::string name, ClosestQuery closest_query) : name_(std::move(name))
 {
   static_manager_ = std::make_unique<coal::DynamicAABBTreeCollisionManager>();
   dynamic_manager_ = std::make_unique<coal::DynamicAABBTreeCollisionManager>();
   contact_test_data_.collision_margin_data = CollisionMarginData(0);
   contact_test_data_.collision_cache = &collision_cache;
+  contact_test_data_.closest_query = closest_query;
 }
 
 std::string CoalDiscreteBVHManager::getName() const { return name_; }
@@ -70,7 +71,7 @@ DiscreteContactManager::UPtr CoalDiscreteBVHManager::clone() const
 {
   CoalCollisionGeometryCache::prune();
 
-  auto manager = std::make_unique<CoalDiscreteBVHManager>(name_);
+  auto manager = std::make_unique<CoalDiscreteBVHManager>(name_, contact_test_data_.closest_query);
 
   std::vector<COW::Ptr> cloned_cows;
   cloned_cows.reserve(collision_objects_.size());

@@ -32,6 +32,8 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/property_tree.h>
 #include <tesseract/common/yaml_extensions.h>
+#include <tesseract/collision/coal/coal_cast_managers.h>
+#include <tesseract/collision/coal/coal_discrete_managers.h>
 #include <tesseract/collision/coal/coal_factories.h>
 #include <tesseract/collision/coal/coal_utils.h>
 #include <tesseract/collision/continuous_contact_manager.h>
@@ -190,7 +192,8 @@ TEST(CoalFactorySchemaUnit, CastFactorySchemaDeclaresItsKeys)  // NOLINT
   const tesseract::collision::tesseract_collision_coal::CoalCastBVHManagerFactory factory;
   const PropertyTree schema = factory.schema();
 
-  ASSERT_EQ(schema.size(), 2U);
+  ASSERT_EQ(schema.size(), 3U);
+  EXPECT_NE(schema.find("closest_query"), nullptr);
   const auto expect_default = [&schema](const char* key, bool expected) {
     const auto default_value = schema.at(key).getAttribute(property_attribute::DEFAULT);
     ASSERT_TRUE(default_value.has_value()) << key;
@@ -202,12 +205,77 @@ TEST(CoalFactorySchemaUnit, CastFactorySchemaDeclaresItsKeys)  // NOLINT
   expect_default("relative_cast", tesseract::collision::tesseract_collision_coal::kDefaultRelativeCast);
 }
 
-TEST(CoalFactorySchemaUnit, DiscreteFactorySchemaDeclaresNoKeys)  // NOLINT
+TEST(CoalFactorySchemaUnit, DiscreteFactorySchemaDeclaresOnlyClosestQuery)  // NOLINT
 {
-  // The discrete manager takes no configuration. A childless schema is also why it accepts any
-  // config block unchecked, unlike its cast sibling.
   const tesseract::collision::tesseract_collision_coal::CoalDiscreteBVHManagerFactory factory;
-  EXPECT_TRUE(factory.schema().empty());
+  const PropertyTree schema = factory.schema();
+  EXPECT_EQ(schema.size(), 1U);
+  EXPECT_NE(schema.find("closest_query"), nullptr);
+}
+
+TEST(CoalFactorySchemaUnit, BothFactoriesRefuseAnUnknownClosestQuery)  // NOLINT
+{
+  const tesseract::collision::tesseract_collision_coal::CoalDiscreteBVHManagerFactory discrete;
+  const tesseract::collision::tesseract_collision_coal::CoalCastBVHManagerFactory cast;
+  const YAML::Node config = YAML::Load("closest_query: nearest");
+  const auto expect_refused = [&config](const auto& factory) {
+    try
+    {
+      static_cast<void>(factory.create("invalid", config));
+      FAIL() << "Expected schema validation to reject an unknown closest_query";
+    }
+    catch (const PropertyTreeValidationError& exception)
+    {
+      const std::string message = exception.what();
+      EXPECT_NE(message.find("closest_query"), std::string::npos) << message;
+      EXPECT_NE(message.find("nearest"), std::string::npos) << message;
+    }
+  };
+  expect_refused(discrete);
+  expect_refused(cast);
+}
+
+TEST(CoalFactorySchemaUnit, DiscreteFactoryCreateRejectsUnknownConfigKey)  // NOLINT
+{
+  // The discrete factory has a key of its own, so like the cast factory it checks its config block. A cast key
+  // is as unknown to it as a made-up one.
+  const tesseract::collision::tesseract_collision_coal::CoalDiscreteBVHManagerFactory factory;
+  for (const std::string key : { "not_a_real_key", "relative_cast" })
+  {
+    try
+    {
+      static_cast<void>(factory.create("invalid", YAML::Load(key + ": true")));
+      FAIL() << "Expected schema validation to reject " << key;
+    }
+    catch (const PropertyTreeValidationError& exception)
+    {
+      const std::string message = exception.what();
+      EXPECT_NE(message.find(key), std::string::npos) << message;
+    }
+  }
+}
+
+TEST(CoalFactorySchemaUnit, ClosestQueryReachesTheManagersAndTheirClones)  // NOLINT
+{
+  using namespace tesseract::collision::tesseract_collision_coal;
+  const CoalDiscreteBVHManagerFactory discrete_factory;
+  const CoalCastBVHManagerFactory cast_factory;
+  const auto expect_query = [&](const YAML::Node& config, ClosestQuery expected) {
+    const auto discrete = discrete_factory.create("discrete", config);
+    ASSERT_NE(discrete, nullptr);
+    EXPECT_EQ(dynamic_cast<const CoalDiscreteBVHManager&>(*discrete).getClosestQuery(), expected);
+    const auto discrete_clone = discrete->clone();
+    EXPECT_EQ(dynamic_cast<const CoalDiscreteBVHManager&>(*discrete_clone).getClosestQuery(), expected);
+
+    const auto cast = cast_factory.create("cast", config);
+    ASSERT_NE(cast, nullptr);
+    EXPECT_EQ(dynamic_cast<const CoalCastBVHManager&>(*cast).getClosestQuery(), expected);
+    const auto cast_clone = cast->clone();
+    EXPECT_EQ(dynamic_cast<const CoalCastBVHManager&>(*cast_clone).getClosestQuery(), expected);
+  };
+  expect_query(YAML::Load("closest_query: distance"), ClosestQuery::DISTANCE);
+  expect_query(YAML::Load("closest_query: collide"), ClosestQuery::COLLIDE);
+  expect_query(YAML::Node(), kDefaultClosestQuery);
 }
 
 int main(int argc, char** argv)
