@@ -534,9 +534,13 @@ void getAverageSupportFromConvex(const ConvexT* convex,
  * neighbor graph is present and V > 32, linear otherwise) to find an extreme
  * vertex, then averages all tied vertices reached via a DFS over neighbors.
  * Tied vertices on a convex polytope form a connected supporting face, so the
- * traversal visits exactly that face. Matches Bullet's GetAverageSupport in
- * the practically-equivalent sense: identical for unique maxima and exact
- * ties; divergence bounded by COAL_EPSILON × face_extent in near-epsilon cases.
+ * traversal visits exactly that face. Agrees with Bullet's GetAverageSupport
+ * only for a unique maximum and for exact ties: Bullet averages every vertex
+ * within BULLET_EPSILON (1e-3 m) of a running maximum, this every vertex within
+ * COAL_EPSILON (1e-6 m) of the maximum. Where vertices lie between the two
+ * windows of the support, Bullet averages them and this does not, so the
+ * support points, and the contact time and point built on them, differ by up
+ * to the extent of those vertices.
  * Box, capsule, cone and cylinder resolve their axis-aligned ties by zeroing
  * the components of the unit @p localNormal within COAL_EPSILON.
  *
@@ -768,27 +772,28 @@ static SweepWitness locateOnSweep(const CastHullShape& hull,
 /**
  * @brief The contact point of a located witness, in the link's frame at the start of its sweep.
  *
- * A contact pinned to one end of the sweep reports that end's support point, taken back through the
- * link's start pose: the end-pose world point for a contact at time 1, so that the link's start pose times
- * the result is the world contact point, as Bullet's calculateContinuousData has it. A contact in between
- * reports the average of the two supports, which is a point of the shape.
+ * A contact pinned to one end of the sweep reports the narrowphase witness, taken back through the link's
+ * start pose: the end-pose world point for a contact at time 1, so that the link's start pose times the
+ * result is the world contact point, as Bullet's calculateContinuousData has it. The witness, not that end's
+ * support point: where the shape rests on a face, the support is the face's centre and the witness the
+ * point of the face nearest the other object. A contact in between reports the average of the two
+ * supports, which is a point of the shape.
  *
  * @param w The located witness: the contact's type and the shape's support point at either end of the sweep
  * @param link_tf0 The link's pose at the start of the sweep
  * @param shape_tf0 The shape's world pose at the start of the sweep
- * @param shape_tf1 The shape's world pose at the end of the sweep
+ * @param witness The narrowphase witness point on the shape, in the world at the end the contact is pinned to
  */
 static Eigen::Vector3d sweepWitnessInLinkFrame(const SweepWitness& w,
                                                const Eigen::Isometry3d& link_tf0,
                                                const Eigen::Isometry3d& shape_tf0,
-                                               const Eigen::Isometry3d& shape_tf1)
+                                               const Eigen::Vector3d& witness)
 {
   switch (w.cc_type)
   {
     case ContinuousCollisionType::CCType_Time0:
-      return applyInverse(link_tf0, shape_tf0 * Eigen::Vector3d(w.pt_local0));
     case ContinuousCollisionType::CCType_Time1:
-      return applyInverse(link_tf0, shape_tf1 * Eigen::Vector3d(w.pt_local1));
+      return applyInverse(link_tf0, witness);
     default:
     {
       const coal::Vec3s avg_pt_local = (w.pt_local0 + w.pt_local1) / 2.0;
@@ -918,21 +923,6 @@ static Eigen::Isometry3d displacementAt(const CastCollisionObjectWrapper& link, 
   return part;
 }
 
-/// sweepWitnessInLinkFrame for a shape that starts @p link's sweep at @p shape_tf0 and ends it where the
-/// link's displacement takes it. A link that is not swept has exactly the identity for a displacement, so
-/// its shape ends exactly where it starts.
-static Eigen::Vector3d pairWitnessInLinkFrame(const SweepWitness& w,
-                                              const CastCollisionObjectWrapper& link,
-                                              const Eigen::Isometry3d& shape_tf0)
-{
-  const Eigen::Isometry3d& link_tf0 = link.getCollisionObjectsTransform();
-  // Only a contact at the end of the sweep reads the shape's end pose.
-  if (w.cc_type != ContinuousCollisionType::CCType_Time1)
-    return sweepWitnessInLinkFrame(w, link_tf0, shape_tf0, shape_tf0);
-
-  return sweepWitnessInLinkFrame(w, link_tf0, shape_tf0, link.getSweepDisplacement() * shape_tf0);
-}
-
 /**
  * @brief Populate the continuous collision fields of a contact between two swept objects collided through
  * a pair hull.
@@ -973,27 +963,34 @@ static void populatePairSweepFields(ContactResult& contact, const PairSweep& pai
   contact.cc_time = { swept_witness.cc_time, swept_witness.cc_time };
   contact.cc_type = { swept_witness.cc_type, swept_witness.cc_type };
 
-  // The local point conventions are stated against each shape's own end pose in the world, not against the
-  // relative one the query used.
-  contact.nearest_points_local[pair.swept_slot] = pairWitnessInLinkFrame(swept_witness, *pair.swept, swept_shape_tf0);
+  const Eigen::Isometry3d carry = displacementAt(*pair.held, swept_witness.cc_time);
+  contact.nearest_points[0] = carry * contact.nearest_points[0];
+  contact.nearest_points[1] = carry * contact.nearest_points[1];
+  contact.normal = carry.linear() * contact.normal;
 
-  // The held shape is not swept, so it rests on one point throughout. A contact at the end of the sweep
-  // reports that point where the link's end pose puts it, as for a swept shape.
+  // The local point conventions are stated against each link's own start pose in the world, not against the
+  // relative frame the query used. A contact pinned to one end has just had its witnesses carried to the world
+  // at that end: the carry is the identity at time 0, and at time 1 the held link's displacement, which takes
+  // the held shape to its end pose and the swept shape from its end pose relative to the held link to its end
+  // pose in the world.
+  const Eigen::Isometry3d& held_tf0 = pair.held->getCollisionObjectsTransform();
+  contact.nearest_points_local[pair.swept_slot] =
+      sweepWitnessInLinkFrame(swept_witness, swept_tf0, swept_shape_tf0, contact.nearest_points[pair.swept_slot]);
+  if (swept_witness.cc_type != ContinuousCollisionType::CCType_Between)
+  {
+    contact.nearest_points_local[pair.held_slot] = applyInverse(held_tf0, contact.nearest_points[pair.held_slot]);
+    return;
+  }
+
+  // In between, the held shape is not swept, so it rests on one point throughout.
   const Eigen::Isometry3d held_shape_tf0 = toIsometry(pair.held_object->getTransform());
   const auto* held_hull = static_cast<const CastHullShape*>(pair.held_object->collisionGeometryPtr());
   const coal::Vec3s held_pt_local = restingPoint(*held_hull->getUnderlyingShape(),
                                                  held_shape_tf0.linear().transpose() * coal::Vec3s(-swept_to_held),
                                                  held_hint,
                                                  use_flat);
-  Eigen::Vector3d held_point = held_shape_tf0 * Eigen::Vector3d(held_pt_local);
-  if (swept_witness.cc_type == ContinuousCollisionType::CCType_Time1)
-    held_point = pair.held->getSweepDisplacement() * held_point;
-  contact.nearest_points_local[pair.held_slot] = applyInverse(pair.held->getCollisionObjectsTransform(), held_point);
-
-  const Eigen::Isometry3d carry = displacementAt(*pair.held, swept_witness.cc_time);
-  contact.nearest_points[0] = carry * contact.nearest_points[0];
-  contact.nearest_points[1] = carry * contact.nearest_points[1];
-  contact.normal = carry.linear() * contact.normal;
+  contact.nearest_points_local[pair.held_slot] =
+      applyInverse(held_tf0, held_shape_tf0 * Eigen::Vector3d(held_pt_local));
 }
 
 /**
@@ -1055,7 +1052,7 @@ void populateContinuousCollisionFields(ContactResult& contact,
     contact.cc_time[i] = w.cc_time;
     contact.cc_type[i] = w.cc_type;
     contact.nearest_points_local[i] =
-        sweepWitnessInLinkFrame(w, cow->getCollisionObjectsTransform(), shape_tf0, shape_tf1);
+        sweepWitnessInLinkFrame(w, cow->getCollisionObjectsTransform(), shape_tf0, contact.nearest_points[i]);
   }
 }
 
