@@ -102,6 +102,12 @@ namespace tesseract::collision::tesseract_collision_coal
  *    relative cast such a pair is not conservative with compensation on.
  * Only a shorter step bounds the last two.
  *
+ * A relative turn that bends the swept shape's path from the hull by more than the sagitta of a point at the
+ * shape's bound radius turning an eighth of a turn is split: the pair is collided part by part along the screw
+ * motion of the relative turn, each part through its own hull, and the nearest part's contact is reported. Each
+ * part's path then bends by at most that much where one joint joins the two links. A turn too small to need it
+ * costs one query, as before.
+ *
  * With relative cast off, each link's own hull is collided against the other's, and a contact carries a
  * time per link. That reads too near wherever the two links pass through the same space at different times,
  * and too far by at most the sum of how far each link's path leaves its own hull: d_arc compensation covers
