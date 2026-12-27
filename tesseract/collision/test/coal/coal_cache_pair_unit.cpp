@@ -11,6 +11,67 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 using namespace tesseract::collision;
 using namespace tesseract::collision::tesseract_collision_coal;
 
+TEST(CoalCachePairUnit, IndependentQueriesStartFromTheCurrentGeometry)  // NOLINT
+{
+  // The two boxes from tesseract_nanobind#567. At this penetration the second
+  // GJK search can return a slightly different depth if seeded by the first.
+  CoalDiscreteBVHManager manager;
+  const auto fixed = std::make_shared<tesseract::geometry::Box>(0.2, 0.2, 0.2);
+  const auto moving = std::make_shared<tesseract::geometry::Box>(0.1, 0.1, 0.1);
+  const tesseract::common::VectorIsometry3d local{ Eigen::Isometry3d::Identity() };
+  ASSERT_TRUE(manager.addCollisionObject("fixed_0", 10, { fixed }, local));
+  ASSERT_TRUE(manager.addCollisionObject("mover_a", 1, { moving }, local));
+  ASSERT_TRUE(manager.addCollisionObject("disabled", 2, { moving }, local, false));
+  manager.setActiveCollisionObjects({ "mover_a", "disabled" });
+
+  // World transforms in metres from the reported repeated row, including its rotation about Z.
+  Eigen::Isometry3d base = Eigen::Isometry3d::Identity();
+  base.translation().x() = -0.6;
+  Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+  pose.linear() << -0.8675953811675836, -0.49727080607720703, 0, 0.49727080607720703, -0.8675953811675836, 0, 0, 0, 1;
+  pose.translation() = Eigen::Vector3d(-0.5571836654716846, 0.01786658432564434, -0.04055276960965308);
+  manager.setCollisionObjectsTransform("fixed_0", base);
+  manager.setCollisionObjectsTransform("mover_a", pose);
+  manager.setCollisionObjectsTransform("disabled", pose);
+
+  const ContactRequest request(ContactTestType::ALL);
+  auto reference = manager.clone();
+  ContactResultMap cold;
+  ContactResultMap warm;
+  reference->contactTest(cold, request);
+  reference->contactTest(warm, request);
+  ContactResultVector first;
+  ContactResultVector second;
+  cold.flattenCopyResults(first);
+  warm.flattenCopyResults(second);
+  ASSERT_EQ(first.size(), 1U);
+  ASSERT_EQ(second.size(), 1U);
+
+  ContactResultMap primed;
+  manager.contactTest(primed, request);
+  for (int repeat = 0; repeat < 2; ++repeat)
+  {
+    // Neither row changes a transform. The search must match a new manager exactly.
+    ContactResultMap contacts;
+    manager.contactTestIndependent(contacts, request);
+    ContactResultVector rows;
+    contacts.flattenCopyResults(rows);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows.front().distance, first.front().distance);
+    EXPECT_EQ(rows.front().normal, first.front().normal);
+    EXPECT_EQ(rows.front().nearest_points, first.front().nearest_points);
+    EXPECT_FALSE(manager.isCollisionObjectEnabled("disabled"));
+  }
+
+  // The choice belongs to the query. A normal call can use the last fresh result.
+  ContactResultMap resumed;
+  manager.contactTest(resumed, request);
+  ContactResultVector rows;
+  resumed.flattenCopyResults(rows);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.front().distance, second.front().distance);
+}
+
 /**
  * @brief Verify that the collision cache produces consistent results across
  * repeated contactTest calls.

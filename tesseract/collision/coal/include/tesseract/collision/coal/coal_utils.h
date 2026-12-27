@@ -578,6 +578,10 @@ struct CollisionCallback : coal::CollisionCallBackBase
 
   bool collide(coal::CollisionObject* o1, coal::CollisionObject* o2) override;
   virtual ~CollisionCallback() = default;
+
+protected:
+  /** @brief Evaluate a candidate pair, optionally starting from its previous GJK direction. */
+  bool collidePair(coal::CollisionObject* o1, coal::CollisionObject* o2, bool reuse_gjk_guess);
 };
 
 #pragma GCC diagnostic pop

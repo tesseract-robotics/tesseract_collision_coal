@@ -376,11 +376,29 @@ CoalDiscreteBVHManager::getContactAllowedValidator() const
 
 void CoalDiscreteBVHManager::contactTest(ContactResultMap& collisions, const ContactRequest& request)
 {
+  CollisionCallback callback;
+  runContactTest(collisions, request, callback);
+}
+
+void CoalDiscreteBVHManager::contactTestIndependent(ContactResultMap& collisions, const ContactRequest& request)
+{
+  // Only broadphase candidates need a new guess. Keep the choice local to this query
+  // so an early return or exception cannot change the next scalar or cast query.
+  struct IndependentCallback final : CollisionCallback
+  {
+    bool collide(coal::CollisionObject* o1, coal::CollisionObject* o2) override { return collidePair(o1, o2, false); }
+  } callback;
+  runContactTest(collisions, request, callback);
+}
+
+void CoalDiscreteBVHManager::runContactTest(ContactResultMap& collisions,
+                                            const ContactRequest& request,
+                                            CollisionCallback& collisionCallback)
+{
   contact_test_data_.res = &collisions;
   contact_test_data_.req = request;
   contact_test_data_.done = false;
 
-  CollisionCallback collisionCallback;
   collisionCallback.cdata = &contact_test_data_;
 
   // Check static-vs-dynamic first (typically the larger pair set), then
