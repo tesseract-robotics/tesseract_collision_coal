@@ -146,7 +146,18 @@ public:
 
   void contactTest(ContactResultMap& collisions, const ContactRequest& request) override final;
 
+  /**
+   * @brief Check independent configurations without inheriting a previous pair's GJK search direction.
+   *
+   * Each candidate starts from its current bounding volumes, including when no transform changed.
+   * The broadphase and collision functors are reused. Subsequent contactTest calls may warm-start
+   * from this query as usual. Like contactTest, this requires exclusive access to the manager.
+   */
+  void contactTestIndependent(ContactResultMap& collisions, const ContactRequest& request);
+
 private:
+  void runContactTest(ContactResultMap& collisions, const ContactRequest& request, CollisionCallback& callback);
+
   /**
    * @brief Add a Coal collision object to the manager
    * @param cow The tesseract Coal collision object

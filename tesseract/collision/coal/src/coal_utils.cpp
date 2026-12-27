@@ -1150,6 +1150,11 @@ static CollisionCacheEntry makeCacheEntry(const coal::CollisionObject& co1,
 
 bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject* o2)
 {
+  return collidePair(o1, o2, true);
+}
+
+bool CollisionCallback::collidePair(coal::CollisionObject* o1, coal::CollisionObject* o2, bool reuse_gjk_guess)
+{
   if (cdata->done)
     return true;
 
@@ -1187,10 +1192,9 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
   auto& entry = col_cache_it->second;
   auto& cached_request = entry.request;
 
-  // Drop the warm-start seed when a COW generation changes (transform or enable/disable), so the
-  // next check re-derives the guess from the current bounding volumes rather than reusing one
-  // aimed at the previous poses.
-  if (entry.gen0 != cow1->gjk_generation_ || entry.gen1 != cow2->gjk_generation_)
+  // Independent queries start from the current bounds even when neither transform changed.
+  // Ordinary queries can reuse the seed until a transform or enable/disable changes.
+  if (!reuse_gjk_guess || entry.gen0 != cow1->gjk_generation_ || entry.gen1 != cow2->gjk_generation_)
   {
     // A swept pair's deepest-point set degenerates to a face whose long axis is the sweep
     // direction, so the witness EPA returns -- and with it cc_time -- is seed-dependent whatever
