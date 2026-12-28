@@ -100,6 +100,7 @@ bool CoalDiscreteBVHManager::addCollisionObject(const tesseract::common::LinkId&
   const COW::Ptr new_cow = createCoalCollisionObject(id, mask_id, shapes, shape_poses, enabled);
   if (new_cow != nullptr)
   {
+    initializeCollisionObjectFilter(active_, *new_cow);
     addCollisionObject(new_cow);
     return true;
   }
@@ -123,6 +124,9 @@ bool CoalDiscreteBVHManager::addCollisionObjects(const std::vector<CollisionObje
     displaced.push_back(obj.id);
 
   removeCollisionObjects(displaced);
+
+  for (const auto& cow : cows)
+    initializeCollisionObjectFilter(active_, *cow);
 
   if (!cows.empty())
     addCollisionObjects(cows, /*defer_update=*/false);
@@ -160,9 +164,12 @@ bool CoalDiscreteBVHManager::removeCollisionObject(const tesseract::common::Link
     const std::vector<CollisionObjectPtr>& objects = it->second->getCollisionObjects();
     coal_co_count_ -= objects.size();
     removeObjects(collision_cache, objects, isStatic(*it->second) ? *static_manager_ : *dynamic_manager_);
+    const bool removed_last_active = active_.erase(it->first) != 0 && active_.empty();
     link2cow_.erase(it);
 
-    active_.erase(id);
+    // Removing the final named link makes every remaining link active.
+    if (removed_last_active)
+      setActiveCollisionObjects({});
 
     return true;
   }
@@ -172,6 +179,7 @@ bool CoalDiscreteBVHManager::removeCollisionObject(const tesseract::common::Link
 
 bool CoalDiscreteBVHManager::removeCollisionObjects(const std::vector<tesseract::common::LinkId>& ids)
 {
+  const bool had_active_list = !active_.empty();
   std::vector<CollisionObjectPtr> static_objs;
   std::vector<CollisionObjectPtr> dynamic_objs;
   std::vector<CollisionObjectPtr> all_objs;
@@ -219,6 +227,10 @@ bool CoalDiscreteBVHManager::removeCollisionObjects(const std::vector<tesseract:
 
   // A cache pass is linear in the whole cache, so the batch takes one instead of one per link.
   invalidateCacheFor(collision_cache, all_objs);
+
+  // Change trees only after all removed objects have been unregistered.
+  if (had_active_list && active_.empty())
+    setActiveCollisionObjects({});
 
   return success;
 }

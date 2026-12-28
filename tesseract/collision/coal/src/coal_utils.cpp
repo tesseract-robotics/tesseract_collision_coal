@@ -1009,6 +1009,9 @@ static void populatePairSweepFields(ContactResult& contact, const PairSweep& pai
  * wrapper, and its cast wrapper joins no broadphase, so it never surfaces here as o1/o2. The dynamic_cast
  * below is what tells a swept object from the regular one it may be paired with, and the wrapper is read
  * as a cast wrapper only behind it.
+ * An active link with no swept form (a mesh) is collided through its regular wrapper, unswept, and
+ * reaches here with its own geometry: the dynamic_cast skips that side, leaving its continuous fields at
+ * their defaults.
  */
 void populateContinuousCollisionFields(ContactResult& contact,
                                        const coal::CollisionObject* o1,
@@ -1098,6 +1101,125 @@ bool pairSweepsFirst(coal::Scalar size1, coal::Scalar size2, const std::string& 
   return size1 < size2 || (!(size2 < size1) && link1 > link2);
 }
 
+/// The geometry the narrowphase collides for @p co; see CoalCollisionObjectWrapper::getNarrowphaseGeometry.
+static const coal::CollisionGeometry* narrowphaseGeometry(const coal::CollisionObject& co)
+{
+  return static_cast<const CoalCollisionObjectWrapper&>(co).getNarrowphaseGeometry();
+}
+
+/// True for a pair of a plane and a swept hull. Coal pairs a plane with a GEOM_CUSTOM shape through GJK,
+/// which cannot take a plane, so collidePlaneHull collides such a pair instead.
+static bool isPlaneHullPair(const coal::CollisionGeometry& g1, const coal::CollisionGeometry& g2)
+{
+  const coal::NODE_TYPE t1 = g1.getNodeType();
+  const coal::NODE_TYPE t2 = g2.getNodeType();
+  return (t1 == coal::GEOM_PLANE && dynamic_cast<const CastHullShape*>(&g2) != nullptr) ||
+         (t2 == coal::GEOM_PLANE && dynamic_cast<const CastHullShape*>(&g1) != nullptr);
+}
+
+// A plane gives the support direction exactly. Keep the winning endpoint when
+// selecting the hull support, before averaging a face or applying a GJK tolerance
+// could give a different point or time. Both projections use the start shape frame.
+static SweepWitness planeSupport(const CastHullShape& hull, const coal::Vec3s& direction, coal::Vec3s& point)
+{
+  const auto* shape = hull.getUnderlyingShape().get();
+  const auto& motion = hull.getCastTransform();
+  constexpr auto with_radius = coal::details::SupportOptions::WithSweptSphere;
+  SweepWitness w;
+  w.pt_local1 = coal::details::getSupport<with_radius>(
+      shape, motion.getRotation().transpose() * direction, hull.getHint1(), hull.getSupportData1());
+  w.pt_local0 = hull.isCastIdentity() ?
+                    w.pt_local1 :
+                    coal::details::getSupport<with_radius>(shape, direction, hull.getHint0(), hull.getSupportData0());
+  const coal::Vec3s end = motion.transform(w.pt_local1);
+  // Each term sees one product, at most two sums and the final difference.
+  // Four unit roundoffs (two epsilons) scale with the absolute terms in metres:
+  // a long tangential sweep can cancel almost entirely in either projection.
+  constexpr auto projection_roundoff = 2 * std::numeric_limits<coal::Scalar>::epsilon();
+  const auto tie = projection_roundoff * direction.cwiseAbs().dot(w.pt_local0.cwiseAbs() + end.cwiseAbs());
+  const auto gain = direction.dot(end) - direction.dot(w.pt_local0);
+  if (gain < -tie)
+  {
+    point = w.pt_local0;
+    w.cc_type = ContinuousCollisionType::CCType_Time0;
+    w.cc_time = 0;
+  }
+  else if (gain > tie)
+  {
+    point = end;
+    w.cc_type = ContinuousCollisionType::CCType_Time1;
+    w.cc_time = 1;
+  }
+  else
+  {
+    // The entire edge supports the plane. Its midpoint is invariant under reversal.
+    point = (w.pt_local0 + end) / 2.0;
+    w.cc_type = ContinuousCollisionType::CCType_Between;
+    w.cc_time = 0.5;
+  }
+  // The hull's arc compensation is additional to the underlying shape's radius.
+  point += hull.getSweptSphereRadius() * direction;
+  return w;
+}
+
+/**
+ * @brief Collide a plane and a swept hull, adding a contact to @p result as coal's ShapeShapeCollider does.
+ * @details Coal's own rule for a plane and a convex shape (details::planeDistance): the plane is two halfspaces,
+ * the hull's support along each one's inward normal gives its signed distance to that side, and the greater of
+ * the two is the distance. Exact for the hull, which is convex. @p g1 and @p g2 are a plane and a CastHullShape
+ * in either order, at @p tf1 and @p tf2; the normal points from @p g1 to @p g2.
+ */
+static std::optional<SweepWitness> collidePlaneHull(const coal::CollisionGeometry& g1,
+                                                    const coal::Transform3s& tf1,
+                                                    const coal::CollisionGeometry& g2,
+                                                    const coal::Transform3s& tf2,
+                                                    const coal::CollisionRequest& request,
+                                                    coal::CollisionResult& result)
+{
+  // Coal disables a pair at minus infinity. Skip both support queries in that case.
+  if (request.security_margin == -std::numeric_limits<coal::Scalar>::infinity())
+    return std::nullopt;
+
+  const bool plane_first = g1.getNodeType() == coal::GEOM_PLANE;
+  const auto& plane = static_cast<const coal::Plane&>(plane_first ? g1 : g2);
+  const auto& hull = static_cast<const CastHullShape&>(plane_first ? g2 : g1);
+  const coal::Transform3s& hull_tf = plane_first ? tf2 : tf1;
+
+  coal::Scalar distance = -std::numeric_limits<coal::Scalar>::infinity();
+  coal::Vec3s on_plane;
+  coal::Vec3s on_hull;
+  coal::Vec3s plane_to_hull;
+  SweepWitness witness;
+  for (const coal::Halfspace& side : coal::transformToHalfspaces(plane, plane_first ? tf1 : tf2))
+  {
+    coal::Vec3s point;
+    const auto candidate = planeSupport(hull, hull_tf.getRotation().transpose() * -side.n, point);
+    const coal::Vec3s support = hull_tf.transform(point);
+    const coal::Scalar side_distance = side.signedDistance(support);
+    // The first side wins a tie, as in details::planeDistance.
+    if (side_distance > distance)
+    {
+      distance = side_distance;
+      on_hull = support;
+      on_plane = support - side_distance * side.n;
+      plane_to_hull = side.n;
+      witness = candidate;
+    }
+  }
+
+  if (distance - request.security_margin > request.collision_distance_threshold ||
+      result.numContacts() >= request.num_max_contacts)
+    return std::nullopt;
+
+  if (plane_first)
+    result.addContact(
+        coal::Contact(&g1, &g2, coal::Contact::NONE, coal::Contact::NONE, on_plane, on_hull, plane_to_hull, distance));
+  else
+    result.addContact(
+        coal::Contact(&g1, &g2, coal::Contact::NONE, coal::Contact::NONE, on_hull, on_plane, -plane_to_hull, distance));
+  return witness;
+}
+
 /// Build the cache entry of a collision object pair. @p cow1 and @p cow2 are the wrappers of @p co1 and
 /// @p co2; @p relative_cast is ContactTestDataWrapper::relative_cast.
 static CollisionCacheEntry makeCacheEntry(const coal::CollisionObject& co1,
@@ -1109,8 +1231,8 @@ static CollisionCacheEntry makeCacheEntry(const coal::CollisionObject& co1,
   const auto* hull1 = dynamic_cast<const CastHullShape*>(co1.collisionGeometryPtr());
   const auto* hull2 = dynamic_cast<const CastHullShape*>(co2.collisionGeometryPtr());
 
-  const coal::CollisionGeometry* geometry1 = co1.collisionGeometryPtr();
-  const coal::CollisionGeometry* geometry2 = co2.collisionGeometryPtr();
+  const coal::CollisionGeometry* geometry1 = narrowphaseGeometry(co1);
+  const coal::CollisionGeometry* geometry2 = narrowphaseGeometry(co2);
   CastHullShape* pair_hull = nullptr;
   bool sweeps_first = false;
   if (relative_cast && hull1 != nullptr && hull2 != nullptr)
@@ -1145,6 +1267,9 @@ static CollisionCacheEntry makeCacheEntry(const coal::CollisionObject& co1,
   entry.pair_hull = pair_hull;
   entry.sweeps_first = sweeps_first;
   entry.first_geometry = geometry1;
+  // A plane is never swept, so a plane-hull pair is never collided through a pair hull either.
+  if (isPlaneHullPair(*geometry1, *geometry2))
+    entry.second_geometry = geometry2;
   return entry;
 }
 
@@ -1232,7 +1357,16 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
   col_result = new_col_result;
 
   // Both objects sit at their start poses: a swept pair's motion is all in its hull.
-  entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
+  std::optional<SweepWitness> plane_witness;
+  if (entry.second_geometry != nullptr)
+    plane_witness = collidePlaneHull(*entry.first_geometry,
+                                     co1->getTransform(),
+                                     *entry.second_geometry,
+                                     co2->getTransform(),
+                                     cached_request,
+                                     col_result);
+  else
+    entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
 
   // Warm-start: cache the GJK/EPA result for the next call on this pair.
   // The cached separating direction (NoCollision) or penetration vector (EPA)
@@ -1308,6 +1442,22 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
       // swept.
       const int held_hint = col_result.cached_support_func_guess[entry.sweeps_first ? 1 : 0];
       populatePairSweepFields(contact, *pair, held_hint, use_flat);
+    }
+    else if (plane_witness)
+    {
+      const auto slot = (entry.first_geometry->getNodeType() == coal::GEOM_PLANE) ? idx1 : idx0;
+      const auto* link = static_cast<const CastCollisionObjectWrapper*>(slot == 0 ? cd1 : cd2);
+      contact.cc_transform[slot] = link->getSweepEndTransform();
+      contact.cc_type[slot] = plane_witness->cc_type;
+      contact.cc_time[slot] = plane_witness->cc_time;
+      // Endpoint contacts already have the world witness in the link's start frame.
+      // Between endpoints, the local point averages the supports in the shape frame.
+      if (plane_witness->cc_type == ContinuousCollisionType::CCType_Between)
+      {
+        const auto& shape_tf = (slot == 0 ? o1 : o2)->getTransform();
+        const coal::Vec3s local = (plane_witness->pt_local0 + plane_witness->pt_local1) / 2.0;
+        contact.nearest_points_local[slot] = applyInverse(contact.transform[slot], shape_tf.transform(local));
+      }
     }
     else if (entry.is_cast)
     {
@@ -1579,6 +1729,14 @@ void applyCollisionFilterMask(CollisionObjectWrapperBase& cow)
     cow.m_collisionFilterMask = CollisionFilterGroups::StaticFilter | CollisionFilterGroups::KinematicFilter;
 }
 
+void initializeCollisionObjectFilter(const std::unordered_set<tesseract::common::LinkId>& active_ids,
+                                     CollisionObjectWrapperBase& cow)
+{
+  cow.m_collisionFilterGroup = isLinkActive(active_ids, cow.getLinkId()) ? CollisionFilterGroups::KinematicFilter :
+                                                                           CollisionFilterGroups::StaticFilter;
+  applyCollisionFilterMask(cow);
+}
+
 bool applyCollisionMarginThreshold(CollisionObjectWrapperBase& cow,
                                    const tesseract::common::CollisionMarginData& margin_data)
 {
@@ -1641,8 +1799,9 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
   {
     if (isKinematic(*cow))
     {
-      // This link was dynamic but is now static: unregister cast from dynamic, register raw in static.
-      for (const auto& co : cast_cow->getCollisionObjects())
+      // This link was dynamic but is now static: unregister whichever wrapper the dynamic tree holds (the
+      // cast one, or the regular one for a link with no swept form), register raw in static.
+      for (const auto& co : dynamicBroadphaseObjects(*cow, *cast_cow))
         dynamic_manager->unregisterObject(co.get());
 
       for (const auto& co : reg_objects)
@@ -1653,7 +1812,19 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
   }
   else
   {
-    if (isStatic(*cow))
+    if (isStatic(*cow) && !hasSweptForm(*cow))
+    {
+      // Static -> kinematic for a link Coal cannot sweep (a mesh, a plane): the cast wrapper stays deferred and the
+      // regular objects move to the dynamic tree, where the link is collided at its one pose, unswept. A
+      // cast transform on it is refused (CoalCastBVHManager). Nothing about the regular wrapper's pose or
+      // AABB changes, so its cached GJK guesses stay valid.
+      for (const auto& co : reg_objects)
+        static_manager->unregisterObject(co.get());
+
+      for (const auto& co : reg_objects)
+        dynamic_manager->registerObject(co.get());
+    }
+    else if (isStatic(*cow))
     {
       // Static -> kinematic: build the deferred cast shapes, then swap broadphases.
       //
@@ -1685,6 +1856,33 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
 
   applyCollisionFilterMask(*cow);
   applyCollisionFilterMask(*cast_cow);
+}
+
+/// The classification makeCastCollisionObject builds by: a shape is wrapped in a CastHullShape, an octree is
+/// expanded into castable boxes, and anything else (a mesh, a height field) has no swept form. A plane is a
+/// shape with no support function, so it has none either.
+static bool hasSweptForm(const coal::CollisionGeometry& geometry)
+{
+  if (geometry.getNodeType() == coal::GEOM_PLANE)
+    return false;
+
+  return dynamic_cast<const coal::ShapeBase*>(&geometry) != nullptr ||
+         dynamic_cast<const coal::OcTree*>(&geometry) != nullptr;
+}
+
+bool hasSweptForm(const CollisionObjectWrapper& cow)
+{
+  const auto& objects = cow.getCollisionObjects();
+  return std::all_of(objects.begin(), objects.end(), [](const CollisionObjectPtr& co) {
+    return hasSweptForm(*co->collisionGeometryPtr());
+  });
+}
+
+void throwNoSweptForm(const tesseract::common::LinkId& id)
+{
+  throw std::runtime_error("Link '" + id.name() +
+                           "': I can only continuous collision check convex shapes, compound shapes made "
+                           "of convex shapes, and octree boxes");
 }
 
 bool CastCollisionObjectWrapper::setSweep(const Eigen::Isometry3d& pose1, const Eigen::Isometry3d& pose2)
@@ -1892,9 +2090,7 @@ CastCOW::Ptr makeCastCollisionObject(const COW::Ptr& cow, bool build_swept, bool
     }
     else
     {
-      throw std::runtime_error("Link '" + cow->getLinkId().name() +
-                               "': I can only continuous collision check convex shapes, compound shapes made "
-                               "of convex shapes, and octree boxes");
+      throwNoSweptForm(cow->getLinkId());
     }
   }
 

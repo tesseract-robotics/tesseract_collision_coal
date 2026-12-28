@@ -96,10 +96,15 @@ void runBulkAddEquivalenceTest()
                                                 boxSpec(LinkId("box_b")),
                                                 boxSpec(LinkId("box_c")) };
 
+  // Both add the boxes static (an active list naming none of them) and promote them together below, so both trees
+  // are built by the same promotion. Added active, a batch builds its tree top-down and a loop inserts one at a
+  // time, and the two can put a pair's links in opposite slots, which is the manager's choice.
   ManagerType bulk;
+  bulk.setActiveCollisionObjects({ LinkId("no_such_link") });
   EXPECT_TRUE(bulk.addCollisionObjects(specs));
 
   ManagerType looped;
+  looped.setActiveCollisionObjects({ LinkId("no_such_link") });
   for (const auto& spec : specs)
     EXPECT_TRUE(looped.addCollisionObject(spec.id, spec.mask_id, spec.shapes, spec.shape_poses, spec.enabled));
 

@@ -58,6 +58,15 @@ namespace tesseract::collision::tesseract_collision_coal
 static const CollisionShapesConst EMPTY_COLLISION_SHAPES_CONST;
 static const tesseract::common::VectorIsometry3d EMPTY_COLLISION_SHAPES_TRANSFORMS;
 
+// A plane participates at one pose by default, but cannot be explicitly selected for casting.
+// Check the whole request before changing any registration or filter, including a replacement.
+static void checkNamedLink(const tesseract::common::LinkId& id, const CollisionShapesConst& shapes)
+{
+  for (const auto& shape : shapes)
+    if (shape->getType() == tesseract::geometry::GeometryType::PLANE)
+      throw std::runtime_error("Link '" + id.name() + "': a plane cannot be named in the active set");
+}
+
 CoalCastBVHManager::CoalCastBVHManager(std::string name, bool d_arc_compensation, bool relative_cast)
   : name_(std::move(name)), d_arc_compensation_(d_arc_compensation)
 {
@@ -98,12 +107,16 @@ bool CoalCastBVHManager::addCollisionObject(const tesseract::common::LinkId& id,
                                             const tesseract::common::VectorIsometry3d& shape_poses,
                                             bool enabled)
 {
+  if (active_.count(id) != 0)
+    checkNamedLink(id, shapes);
+
   if (link2cow_.find(id) != link2cow_.end())
     removeCollisionObject(id);
 
   const COW::Ptr new_cow = createCoalCollisionObject(id, mask_id, shapes, shape_poses, enabled);
   if (new_cow != nullptr)
   {
+    initializeCollisionObjectFilter(active_, *new_cow);
     addCollisionObject(new_cow);
     return true;
   }
@@ -115,6 +128,9 @@ bool CoalCastBVHManager::addCollisionObjects(const std::vector<CollisionObjectSp
 {
   std::vector<COW::Ptr> cows;
   const bool success = buildCoalCollisionObjects(objects, cows);
+  for (const auto& cow : cows)
+    if (active_.count(cow->getLinkId()) != 0)
+      checkNamedLink(cow->getLinkId(), cow->getCollisionGeometries());
 
   // The primitive does not displace an already-registered object, so do here what the single-object entry point
   // does. Skipping this orphans the old object's broadphase proxy. Every id the batch names is removed, including
@@ -127,6 +143,9 @@ bool CoalCastBVHManager::addCollisionObjects(const std::vector<CollisionObjectSp
     displaced.push_back(obj.id);
 
   removeCollisionObjects(displaced);
+
+  for (const auto& cow : cows)
+    initializeCollisionObjectFilter(active_, *cow);
 
   if (!cows.empty())
     addCollisionObjects(cows, /*defer_update=*/false);
@@ -175,16 +194,16 @@ bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& 
 
     // Every link in link2cow_ has a mate in link2castcow_; both add paths write the two maps together
     // and this is the only place either is erased.
-    auto it_cast = link2castcow_.find(id);
+    auto it_cast = link2castcow_.find(it->first);
     assert(it_cast != link2castcow_.end());
 
     // Add registers a static link through its regular wrapper and any other link through its cast
-    // wrapper. Removal decides on the same question, or the broadphase keeps pointers into a wrapper
-    // the maps no longer own.
+    // wrapper, or its regular one when it has no swept form. Removal decides on the same question, or the
+    // broadphase keeps pointers into a wrapper the maps no longer own.
     if (!is_kinematic)
       unregisterObjects(objects, *static_manager_);
     else
-      unregisterObjects(it_cast->second->getCollisionObjects(), *dynamic_manager_);
+      unregisterObjects(dynamicBroadphaseObjects(*it->second, *it_cast->second), *dynamic_manager_);
 
     // Cache entries do not follow that question. They are keyed on raw collision object addresses and
     // survive the promotion or demotion that swaps which wrapper is registered, so the wrapper that is
@@ -192,9 +211,12 @@ bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& 
     // pass covers both, which matters because a pass is linear in the whole cache.
     invalidateCacheFor(collision_cache, objects, it_cast->second->getCollisionObjects());
 
+    const bool removed_last_active = active_.erase(it->first) != 0 && active_.empty();
     link2cow_.erase(it);
-    active_.erase(id);
     link2castcow_.erase(it_cast);
+    // Removing the final named link makes every remaining link active.
+    if (removed_last_active)
+      setActiveCollisionObjects({});
 
     return true;
   }
@@ -204,6 +226,7 @@ bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& 
 
 bool CoalCastBVHManager::removeCollisionObjects(const std::vector<tesseract::common::LinkId>& ids)
 {
+  const bool had_active_list = !active_.empty();
   std::vector<CollisionObjectPtr> static_objs;
   std::vector<CollisionObjectPtr> dynamic_objs;
   std::vector<CollisionObjectPtr> all_regular_objs;
@@ -231,12 +254,17 @@ bool CoalCastBVHManager::removeCollisionObjects(const std::vector<tesseract::com
     const std::vector<CollisionObjectPtr>& cast_objects = it_cast->second->getCollisionObjects();
 
     // Add registers a static link through its regular wrapper and any other link through its cast
-    // wrapper. Removal decides on the same question, or the broadphase keeps pointers into a wrapper
-    // the maps no longer own.
+    // wrapper, or its regular one when it has no swept form. Removal decides on the same question, or the
+    // broadphase keeps pointers into a wrapper the maps no longer own.
     if (!isKinematic(*it->second))
+    {
       static_objs.insert(static_objs.end(), objects.begin(), objects.end());
+    }
     else
-      dynamic_objs.insert(dynamic_objs.end(), cast_objects.begin(), cast_objects.end());
+    {
+      const auto& registered = dynamicBroadphaseObjects(*it->second, *it_cast->second);
+      dynamic_objs.insert(dynamic_objs.end(), registered.begin(), registered.end());
+    }
 
     // Cache entries do not follow that question. They are keyed on raw collision object addresses and
     // survive the promotion or demotion that swaps which wrapper is registered, so the wrapper that is
@@ -268,6 +296,10 @@ bool CoalCastBVHManager::removeCollisionObjects(const std::vector<tesseract::com
 
   // A cache pass is linear in the whole cache, so the batch takes one instead of one per link.
   invalidateCacheFor(collision_cache, all_regular_objs, all_cast_objs);
+
+  // Change trees only after all removed objects have been unregistered.
+  if (had_active_list && active_.empty())
+    setActiveCollisionObjects({});
 
   return success;
 }
@@ -363,10 +395,10 @@ void CoalCastBVHManager::setCollisionObjectsTransform(const tesseract::common::L
   auto cast_it = link2castcow_.find(id);
   if (cast_it != link2castcow_.end())
   {
+    requireSweepable(*cast_it->second, pose1, pose2);
     static_update_.clear();
     dynamic_update_.clear();
-    auto reg_it = link2cow_.find(id);
-    collectCastTransformUpdate(cast_it, reg_it, pose1, pose2);
+    collectDualPoseUpdate(cast_it, pose1, pose2);
     flushBatchUpdate();
   }
 }
@@ -378,8 +410,8 @@ void CoalCastBVHManager::setCollisionObjectsTransform(const tesseract::common::L
     throw std::runtime_error("CoalCastBVHManager, setCollisionObjectsTransform received " +
                              std::to_string(pose1.size()) + " start poses and " + std::to_string(pose2.size()) +
                              " end poses!");
-  static_update_.clear();
-  dynamic_update_.clear();
+
+  // Refused before anything is written, so a refusal leaves every link of the batch as it was.
   for (const auto& [id, tf1] : pose1)
   {
     auto it2 = pose2.find(id);
@@ -388,11 +420,19 @@ void CoalCastBVHManager::setCollisionObjectsTransform(const tesseract::common::L
                                id.name() + "' with no matching end pose!");
 
     auto cast_it = link2castcow_.find(id);
+    if (cast_it != link2castcow_.end())
+      requireSweepable(*cast_it->second, tf1, it2->second);
+  }
+
+  static_update_.clear();
+  dynamic_update_.clear();
+  for (const auto& [id, tf1] : pose1)
+  {
+    auto cast_it = link2castcow_.find(id);
     if (cast_it == link2castcow_.end())
       continue;
 
-    auto reg_it = link2cow_.find(id);
-    collectCastTransformUpdate(cast_it, reg_it, tf1, it2->second);
+    collectDualPoseUpdate(cast_it, tf1, pose2.at(id));
   }
   flushBatchUpdate();
 }
@@ -424,6 +464,14 @@ void CoalCastBVHManager::setCollisionObjectsTransform(const std::vector<tesserac
                              " ids but " + std::to_string(pose1.size()) + " start poses and " +
                              std::to_string(pose2.size()) + " end poses!");
 
+  // Refused before anything is written, so a refusal leaves every link of the batch as it was.
+  for (std::size_t i = 0; i < ids.size(); ++i)
+  {
+    auto cast_it = link2castcow_.find(ids[i]);
+    if (cast_it != link2castcow_.end())
+      requireSweepable(*cast_it->second, pose1[i], pose2[i]);
+  }
+
   static_update_.clear();
   dynamic_update_.clear();
   for (std::size_t i = 0; i < ids.size(); ++i)
@@ -432,8 +480,7 @@ void CoalCastBVHManager::setCollisionObjectsTransform(const std::vector<tesserac
     if (cast_it == link2castcow_.end())
       continue;
 
-    auto reg_it = link2cow_.find(ids[i]);
-    collectCastTransformUpdate(cast_it, reg_it, pose1[i], pose2[i]);
+    collectDualPoseUpdate(cast_it, pose1[i], pose2[i]);
   }
   flushBatchUpdate();
 }
@@ -445,6 +492,13 @@ const std::vector<tesseract::common::LinkId>& CoalCastBVHManager::getCollisionOb
 
 void CoalCastBVHManager::setActiveCollisionObjects(const std::unordered_set<tesseract::common::LinkId>& ids)
 {
+  for (const auto& id : ids)
+  {
+    auto it = link2cow_.find(id);
+    if (it != link2cow_.end())
+      checkNamedLink(id, it->second->getCollisionGeometries());
+  }
+
   active_ = ids;
 
   for (auto& [id, cow] : link2cow_)
@@ -548,10 +602,11 @@ void CoalCastBVHManager::addCollisionObject(const COW::Ptr& cow)
 
   // Create cast collision object. A static link's cast shapes are deferred - it is collided through its
   // regular wrapper - and built when it goes kinematic. Kinematic objects (e.g. during clone) build
-  // immediately to avoid a wasted clone.
+  // immediately to avoid a wasted clone, unless the link has no swept form: then its cast wrapper stays
+  // deferred and the regular wrapper is what the dynamic tree holds.
   const bool is_kinematic = isKinematic(*cow);
-  CastCOW::Ptr& cast_ref =
-      (link2castcow_[lid] = makeCastCollisionObject(cow, /*build_swept=*/is_kinematic, d_arc_compensation_));
+  CastCOW::Ptr& cast_ref = (link2castcow_[lid] = makeCastCollisionObject(
+                                cow, /*build_swept=*/is_kinematic && hasSweptForm(*cow), d_arc_compensation_));
 
   if (!is_kinematic)
   {
@@ -561,7 +616,7 @@ void CoalCastBVHManager::addCollisionObject(const COW::Ptr& cow)
   }
   else
   {
-    for (const auto& co : cast_ref->getCollisionObjects())
+    for (const auto& co : dynamicBroadphaseObjects(*cow, *cast_ref))
       dynamic_manager_->registerObject(co.get());
   }
 
@@ -588,9 +643,11 @@ void CoalCastBVHManager::addCollisionObjects(const std::vector<COW::Ptr>& cows, 
     // Must precede the cast wrapper's construction below: that wrapper takes its threshold from this one.
     applyCollisionMarginThreshold(*cow, contact_test_data_.collision_margin_data);
 
+    // A kinematic link (e.g. during clone) builds its cast wrapper now, unless it has no swept form: then the
+    // wrapper stays deferred, as it was in the manager cloned from, and the regular wrapper is registered.
     const bool is_kinematic = isKinematic(*cow);
-    CastCOW::Ptr& cast_ref =
-        (link2castcow_[lid] = makeCastCollisionObject(cow, /*build_swept=*/is_kinematic, d_arc_compensation_));
+    CastCOW::Ptr& cast_ref = (link2castcow_[lid] = makeCastCollisionObject(
+                                  cow, /*build_swept=*/is_kinematic && hasSweptForm(*cow), d_arc_compensation_));
 
     if (!is_kinematic)
     {
@@ -599,7 +656,7 @@ void CoalCastBVHManager::addCollisionObjects(const std::vector<COW::Ptr>& cows, 
     }
     else
     {
-      for (const auto& co : cast_ref->getCollisionObjects())
+      for (const auto& co : dynamicBroadphaseObjects(*cow, *cast_ref))
         dynamic_objs.push_back(co.get());
     }
   }
@@ -628,19 +685,50 @@ void CoalCastBVHManager::addCollisionObjects(const std::vector<COW::Ptr>& cows, 
   }
 }
 
-void CoalCastBVHManager::appendRegularBroadphaseUpdate(COW& reg_cow)
+void CoalCastBVHManager::appendRegularBroadphaseUpdate(COW& reg_cow, const CastCOW& cast_cow)
 {
   if (!isKinematic(reg_cow))
     reg_cow.appendCollisionObjectsRaw(static_update_);
+  else if (isActiveUncast(cast_cow))
+    reg_cow.appendCollisionObjectsRaw(dynamic_update_);
 }
 
 void CoalCastBVHManager::appendCastBroadphaseUpdate(CastCOW& cast_cow)
 {
-  if (isKinematic(cast_cow))
+  if (isKinematic(cast_cow) && !isActiveUncast(cast_cow))
     cast_cow.appendCollisionObjectsRaw(dynamic_update_);
 }
 
-bool CoalCastBVHManager::collectRegularTransformUpdate(COW& reg_cow, const Eigen::Isometry3d& pose)
+void CoalCastBVHManager::requireSweepable(const CastCOW& cast_cow,
+                                          const Eigen::Isometry3d& pose1,
+                                          const Eigen::Isometry3d& pose2)
+{
+  // Exact: Eigen's == compares every coefficient bit for bit, which is what the environment's same-object call
+  // satisfies and what any real motion, however small, does not.
+  if (isActiveUncast(cast_cow) && pose1.matrix() != pose2.matrix())
+    throwNoSweptForm(cast_cow.getLinkId());
+}
+
+void CoalCastBVHManager::collectDualPoseUpdate(Link2CastCOW::iterator cast_it,
+                                               const Eigen::Isometry3d& pose1,
+                                               const Eigen::Isometry3d& pose2)
+{
+  // Every link in link2castcow_ has a mate in link2cow_; both add paths write the two maps together.
+  auto reg_it = link2cow_.find(cast_it->first);
+  assert(reg_it != link2cow_.end());
+
+  if (isActiveUncast(*cast_it->second))
+  {
+    collectTransformUpdate(reg_it, pose1);
+    return;
+  }
+
+  collectCastTransformUpdate(cast_it, reg_it, pose1, pose2);
+}
+
+bool CoalCastBVHManager::collectRegularTransformUpdate(COW& reg_cow,
+                                                       const CastCOW& cast_cow,
+                                                       const Eigen::Isometry3d& pose)
 {
   const Eigen::Isometry3d& cur_tf = reg_cow.getCollisionObjectsTransform();
   if (tesseract::common::almostEqualRelativeAndAbs(cur_tf, pose))
@@ -648,24 +736,26 @@ bool CoalCastBVHManager::collectRegularTransformUpdate(COW& reg_cow, const Eigen
 
   reg_cow.gjk_generation_++;
   reg_cow.setCollisionObjectsTransform(pose);
-  appendRegularBroadphaseUpdate(reg_cow);
+  appendRegularBroadphaseUpdate(reg_cow, cast_cow);
   return true;
 }
 
 void CoalCastBVHManager::collectTransformUpdate(Link2COW::iterator it, const Eigen::Isometry3d& pose)
 {
-  const bool moved = collectRegularTransformUpdate(*it->second, pose);
-
+  // Every link in link2cow_ has a mate in link2castcow_; both add paths write the two maps together.
   auto cast_it = link2castcow_.find(it->first);
-  if (cast_it == link2castcow_.end())
-    return;
-
+  assert(cast_it != link2castcow_.end());
   CastCOW& cast_cow = *cast_it->second;
+
+  const bool moved = collectRegularTransformUpdate(*it->second, cast_cow, pose);
 
   // A static link's cast wrapper carries no pose or sweep that anything reads: it is in no broadphase, and
   // updateCollisionObjectFilters brings both current at the moment the link is promoted. Writing them here
-  // would recompute an AABB per shape, per state update, for state that promotion discards anyway.
-  if (!isKinematic(cast_cow))
+  // would recompute an AABB per shape, per state update, for state that promotion discards anyway. An active
+  // link with no swept form is the same: its regular wrapper is what the dynamic tree holds, and its cast
+  // wrapper is deferred, holding the link's own geometry, which the CastHullShape downcast below would
+  // misread.
+  if (!isKinematic(cast_cow) || isActiveUncast(cast_cow))
     return;
 
   // A pose set without a sweep must leave no sweep behind: re-applying the last dual-pose call's sweep from
@@ -687,11 +777,15 @@ void CoalCastBVHManager::collectCastTransformUpdate(Link2CastCOW::iterator cast_
 {
   CastCOW::Ptr& cow = cast_it->second;
 
+  // An active link with no swept form never reaches here: collectDualPoseUpdate routes its (equal-pose) update to
+  // the single-pose path, and requireSweepable refuses any other.
+  assert(!isActiveUncast(*cow));
+
   // Publish the regular object before the early return below: for a static link it is what static_manager_
   // holds. Its GJK generation follows whether it changed, which is what the helper reports - whether the
   // cast wrapper changed is a separate question, and one the static path never publishes.
   if (reg_it != link2cow_.end())
-    collectRegularTransformUpdate(*reg_it->second, pose1);
+    collectRegularTransformUpdate(*reg_it->second, *cow, pose1);
 
   // A static link's cast wrapper is deferred: it holds the link's own geometry, which carries no sweep, and
   // nothing reads its pose until the link is promoted. Setting a sweep on a static link is meaningless in
@@ -750,12 +844,12 @@ void CoalCastBVHManager::onCollisionMarginDataChanged()
   static_update_.clear();
   dynamic_update_.clear();
 
-  // Update regular collision objects (only static ones are in the broadphase;
-  // kinematic links use the cast version in the dynamic manager instead)
-  for (auto& cow : link2cow_)
+  // Update regular collision objects (in the broadphase for static links and for active links with no swept
+  // form; other kinematic links use the cast version in the dynamic manager instead)
+  for (auto& [id, cow] : link2cow_)
   {
-    if (applyCollisionMarginThreshold(*cow.second, contact_test_data_.collision_margin_data))
-      appendRegularBroadphaseUpdate(*cow.second);
+    if (applyCollisionMarginThreshold(*cow, contact_test_data_.collision_margin_data))
+      appendRegularBroadphaseUpdate(*cow, *link2castcow_.at(id));
   }
 
   // Also update cast collision objects
