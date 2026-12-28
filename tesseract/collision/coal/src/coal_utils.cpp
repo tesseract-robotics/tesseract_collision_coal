@@ -48,6 +48,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <coal/shape/convex.h>
 #include <coal/data_types.h>
 #include <coal/octree.h>
+#include <coal/traversal_stats.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -62,6 +63,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/logging.h>
 #include <tesseract/common/utils.h>
+#include <tesseract/collision/narrowphase_stats.h>
 #include <tesseract/collision/coal/coal_utils.h>
 #include <tesseract/collision/coal/coal_collision_geometry_cache.h>
 #include <tesseract/collision/coal/coal_casthullshape.h>
@@ -1231,8 +1233,22 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
   static const coal::CollisionResult new_col_result;
   col_result = new_col_result;
 
+#ifdef COAL_ENABLE_TRAVERSAL_STATS
+  // Coal owns the calling thread's traversal totals. Take a copy for this pair without resetting them.
+  const auto* traversal = entry.multi_leaf ? &coal::traversalStats() : nullptr;
+  const auto before = traversal != nullptr ? *traversal : coal::TraversalStats{};
+#endif
+
   // Both objects sit at their start poses: a swept pair's motion is all in its hull.
   entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
+
+  // Count misses too. Only the -infinity sentinel makes ComputeCollision return before testing the shapes.
+  if (!entry.multi_leaf && cached_request.security_margin != -std::numeric_limits<coal::Scalar>::infinity())
+    countPrimitiveTest();
+#ifdef COAL_ENABLE_TRAVERSAL_STATS
+  if (traversal != nullptr)
+    addNarrowphaseStats({ traversal->leaf_tests - before.leaf_tests, 0, traversal->bv_tests - before.bv_tests });
+#endif
 
   // Warm-start: cache the GJK/EPA result for the next call on this pair.
   // The cached separating direction (NoCollision) or penetration vector (EPA)
