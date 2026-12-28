@@ -12,12 +12,41 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/geometry/geometries.h>
 #include <tesseract/common/resource_locator.h>
 
+#include <cmath>
 #include <unordered_set>
 
 namespace tesseract::collision::test_suite
 {
 namespace detail
 {
+// Opposite leaves of the 2 m cubes have 1.2 m between centres. A staggered
+// pair differs by one more leaf in y or z. The 0.25 m margin admits both
+// for the circumscribed-to-inscribed sphere fixture.
+inline void
+checkOctomapDistances(const ContactResultVector& contacts, ContactTestType request, double aligned, bool swept)
+{
+  ASSERT_FALSE(contacts.empty());
+  constexpr double tolerance = 0.001;  // Original distance tolerance in metres.
+  constexpr double leaf = 1.0;
+  constexpr double axial = 2.0 * 1.1 - leaf;
+  const double staggered = aligned + (std::hypot(axial, leaf) - axial);
+  const bool include_staggered = staggered <= 0.25 && request != ContactTestType::CLOSEST;
+  std::size_t count_aligned = 0;
+  for (const auto& contact : contacts)
+  {
+    if (include_staggered && std::abs(contact.distance - staggered) <= tolerance)
+      continue;
+    EXPECT_NEAR(contact.distance, aligned, tolerance);
+    ++count_aligned;
+  }
+  if (include_staggered && request == ContactTestType::ALL)
+  {
+    // Four facing pairs. The y sweep reaches the other four y combinations.
+    EXPECT_EQ(count_aligned, swept ? 8U : 4U);
+    EXPECT_EQ(contacts.size() - count_aligned, 8U);
+  }
+}
+
 template <class T>
 inline void addCollisionObjects(T& checker,
                                 tesseract::geometry::OctreeSubType subtype1,
@@ -103,11 +132,7 @@ inline void runTestOctomap(DiscreteContactManager& checker, ContactTestType test
   ContactResultVector result_vector;
   result.flattenMoveResults(result_vector);
 
-  EXPECT_TRUE(!result_vector.empty());
-  for (const auto& cr : result_vector)
-  {
-    EXPECT_NEAR(cr.distance, expected_distance, 0.001);
-  }
+  checkOctomapDistances(result_vector, test_type, expected_distance, false);
 }
 
 inline void runTestOctomap(ContinuousContactManager& checker, ContactTestType test_type, double expected_distance)
@@ -145,11 +170,7 @@ inline void runTestOctomap(ContinuousContactManager& checker, ContactTestType te
   ContactResultVector result_vector;
   result.flattenCopyResults(result_vector);
 
-  EXPECT_TRUE(!result_vector.empty());
-  for (const auto& cr : result_vector)
-  {
-    EXPECT_NEAR(cr.distance, expected_distance, 0.001);
-  }
+  checkOctomapDistances(result_vector, test_type, expected_distance, true);
 }
 }  // namespace detail
 
