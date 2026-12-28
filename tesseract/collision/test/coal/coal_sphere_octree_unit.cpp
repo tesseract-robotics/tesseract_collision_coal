@@ -76,7 +76,9 @@ void checkLeaf(OctreeSubType kind)
     result.flattenMoveResults(contacts);
     ASSERT_EQ(contacts.size(), hit ? 1U : 0U);
     if (hit)
+    {
       EXPECT_LT(contacts.front().distance, 0.0);
+    }
   };
 
   check(Eigen::Vector3d(0.5, 0, 0), true);
