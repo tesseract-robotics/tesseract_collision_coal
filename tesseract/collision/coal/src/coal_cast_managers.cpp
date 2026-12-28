@@ -98,10 +98,13 @@ bool CoalCastBVHManager::addCollisionObject(const tesseract::common::LinkId& id,
                                             const tesseract::common::VectorIsometry3d& shape_poses,
                                             bool enabled)
 {
-  if (link2cow_.find(id) != link2cow_.end())
-    removeCollisionObject(id);
-
-  const COW::Ptr new_cow = createCoalCollisionObject(id, mask_id, shapes, shape_poses, enabled);
+  // The caller can borrow the ID from the ordered list and all four arguments from either wrapper.
+  // unregisterLink returns the regular wrapper. Keep the cast wrapper's separate vectors alive too.
+  const auto cast = link2castcow_.find(id);
+  const CastCOW::Ptr displaced_cast = (cast == link2castcow_.end()) ? nullptr : cast->second;
+  const auto displaced = unregisterLink(id);
+  const auto& link = displaced.empty() ? id : displaced.key();
+  const COW::Ptr new_cow = createCoalCollisionObject(link, mask_id, shapes, shape_poses, enabled);
   if (new_cow != nullptr)
   {
     addCollisionObject(new_cow);
@@ -126,7 +129,7 @@ bool CoalCastBVHManager::addCollisionObjects(const std::vector<CollisionObjectSp
   for (const auto& obj : objects)
     displaced.push_back(obj.id);
 
-  removeCollisionObjects(displaced);
+  unregisterLinks(displaced, /*forget_active=*/false);
 
   if (!cows.empty())
     addCollisionObjects(cows, /*defer_update=*/false);
@@ -162,6 +165,15 @@ std::size_t CoalCastBVHManager::getCollisionCacheSize() const { return collision
 
 bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& id)
 {
+  const auto removed = unregisterLink(id);
+  if (removed.empty())
+    return false;
+  active_.erase(removed.key());
+  return true;
+}
+
+Link2COW::node_type CoalCastBVHManager::unregisterLink(const tesseract::common::LinkId& id)
+{
   auto it = link2cow_.find(id);
   if (it != link2cow_.end())
   {
@@ -175,7 +187,7 @@ bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& 
 
     // Every link in link2cow_ has a mate in link2castcow_; both add paths write the two maps together
     // and this is the only place either is erased.
-    auto it_cast = link2castcow_.find(id);
+    auto it_cast = link2castcow_.find(it->first);
     assert(it_cast != link2castcow_.end());
 
     // Add registers a static link through its regular wrapper and any other link through its cast
@@ -192,17 +204,19 @@ bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& 
     // pass covers both, which matters because a pass is linear in the whole cache.
     invalidateCacheFor(collision_cache, objects, it_cast->second->getCollisionObjects());
 
-    link2cow_.erase(it);
-    active_.erase(id);
     link2castcow_.erase(it_cast);
-
-    return true;
+    return link2cow_.extract(it);
   }
 
-  return false;
+  return {};
 }
 
 bool CoalCastBVHManager::removeCollisionObjects(const std::vector<tesseract::common::LinkId>& ids)
+{
+  return unregisterLinks(ids, /*forget_active=*/true);
+}
+
+bool CoalCastBVHManager::unregisterLinks(const std::vector<tesseract::common::LinkId>& ids, bool forget_active)
 {
   std::vector<CollisionObjectPtr> static_objs;
   std::vector<CollisionObjectPtr> dynamic_objs;
@@ -247,7 +261,8 @@ bool CoalCastBVHManager::removeCollisionObjects(const std::vector<tesseract::com
 
     removed.insert(id);
     link2cow_.erase(it);
-    active_.erase(id);
+    if (forget_active)
+      active_.erase(id);
     link2castcow_.erase(it_cast);
   }
 
