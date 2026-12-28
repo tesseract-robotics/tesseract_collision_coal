@@ -5,6 +5,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
@@ -12,6 +13,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 #include <tesseract/collision/coal/coal_cast_managers.h>
 #include <tesseract/collision/coal/coal_discrete_managers.h>
 #include <tesseract/geometry/impl/box.h>
+#include <tesseract/geometry/impl/sphere.h>
 
 using namespace tesseract::collision;
 using tesseract::collision::tesseract_collision_coal::CoalCastBVHManager;
@@ -173,6 +175,115 @@ TEST(CoalBulkAddUnit, DiscreteDuplicateIdReplaces)  // NOLINT
 TEST(CoalBulkAddUnit, CastDuplicateIdReplaces)  // NOLINT
 {
   runBulkAddDuplicateIdTest<CoalCastBVHManager>();
+}
+
+// No filter reset between replacement and query. Reapplying the original list would hide the lost membership.
+template <typename ManagerType>
+void runActiveReplacementTest()
+{
+  const LinkId a("a");
+  const LinkId b("b");
+  const LinkId c("c");
+  const std::unordered_set<LinkId> active{ a, b };
+  auto sphere = [](const LinkId& id, double x) {
+    CollisionObjectSpec spec;
+    spec.id = id;
+    spec.shapes = { std::make_shared<tesseract::geometry::Sphere>(0.5) };
+    spec.shape_poses = { at(x) };
+    return spec;
+  };
+  auto check = [&](auto& manager) {
+    EXPECT_EQ(manager.getActiveCollisionObjects(), active);
+    ContactResultMap result;
+    manager.contactTest(result, ContactRequest(ContactTestType::ALL));
+    ASSERT_EQ(contactPairs(result), std::vector<std::string>{ "a|c" });
+    ContactResultVector flat;
+    result.flattenCopyResults(flat);
+    ASSERT_EQ(flat.size(), 1U);
+    // Centres 0.75 m apart with two 0.5 m radii.
+    EXPECT_DOUBLE_EQ(flat.front().distance, -0.25);
+  };
+
+  for (const bool bulk : { false, true })
+  {
+    SCOPED_TRACE(bulk ? "batch" : "scalar");
+    ManagerType manager;
+    manager.setActiveCollisionObjects(active);
+    ASSERT_TRUE(manager.addCollisionObjects({ sphere(a, -4.0), sphere(b, 4.0), sphere(c, 0.75) }));
+    const auto replacement = sphere(a, 0.0);
+    if (bulk)
+      ASSERT_TRUE(manager.addCollisionObjects({ sphere(a, -2.0), replacement }));
+    else
+      ASSERT_TRUE(manager.addCollisionObject(a, 0, replacement.shapes, replacement.shape_poses));
+    check(manager);
+    check(*manager.clone());
+
+    // A bad spec displaces the old geometry. The ID, like one named before its first add, stays selected.
+    CollisionObjectSpec bad;
+    bad.id = a;
+    if (bulk)
+      EXPECT_FALSE(manager.addCollisionObjects({ bad }));
+    else
+      EXPECT_FALSE(manager.addCollisionObject(a, 0, bad.shapes, bad.shape_poses));
+    ASSERT_FALSE(manager.hasCollisionObject(a));
+    EXPECT_EQ(manager.getActiveCollisionObjects(), active);
+    ASSERT_TRUE(manager.addCollisionObjects({ replacement }));
+    check(manager);
+
+    // Replacing a static link must leave it static. Explicit removal must forget a.
+    ASSERT_TRUE(manager.addCollisionObjects({ sphere(c, 0.75) }));
+    check(manager);
+    if (bulk)
+      EXPECT_TRUE(manager.removeCollisionObjects({ a }));
+    else
+      EXPECT_TRUE(manager.removeCollisionObject(a));
+    EXPECT_EQ(manager.getActiveCollisionObjects(), std::unordered_set<LinkId>{ b });
+    ASSERT_TRUE(manager.addCollisionObjects({ replacement }));
+    ContactResultMap result;
+    manager.contactTest(result, ContactRequest(ContactTestType::ALL));
+    EXPECT_TRUE(result.empty());
+  }
+}
+
+TEST(CoalBulkAddUnit, DiscreteReplacementPreservesActiveLinks)  // NOLINT
+{
+  runActiveReplacementTest<CoalDiscreteBVHManager>();
+}
+
+TEST(CoalBulkAddUnit, CastReplacementPreservesActiveLinks)  // NOLINT
+{
+  runActiveReplacementTest<CoalCastBVHManager>();
+}
+
+template <typename ManagerType>
+void runBorrowedReplacementTest()
+{
+  ManagerType manager;
+  const LinkId a("a");
+  const LinkId b("b");
+  manager.setActiveCollisionObjects({ a, b });
+  ASSERT_TRUE(manager.addCollisionObjects({ boxSpec(a), boxSpec(b) }));
+
+  // Erasing the first vector entry shifts b into a's slot. The shape arrays live on the displaced wrapper.
+  ASSERT_TRUE(manager.addCollisionObject(manager.getCollisionObjects().front(),
+                                         0,
+                                         manager.getCollisionObjectGeometries(a),
+                                         manager.getCollisionObjectGeometriesTransforms(a)));
+  ASSERT_EQ(manager.getCollisionObjects(), std::vector<LinkId>({ b, a }));
+  ASSERT_EQ(manager.getCollisionObjectGeometries(a).size(), 1U);
+  ASSERT_TRUE(manager.removeCollisionObject(manager.getCollisionObjects().front()));
+  EXPECT_EQ(manager.getCollisionObjects(), std::vector<LinkId>{ a });
+  EXPECT_EQ(manager.getActiveCollisionObjects(), std::unordered_set<LinkId>{ a });
+}
+
+TEST(CoalBulkAddUnit, DiscreteReplacementWithBorrowedInputs)  // NOLINT
+{
+  runBorrowedReplacementTest<CoalDiscreteBVHManager>();
+}
+
+TEST(CoalBulkAddUnit, CastReplacementWithBorrowedInputs)  // NOLINT
+{
+  runBorrowedReplacementTest<CoalCastBVHManager>();
 }
 
 // A repeated id inside one batch resolves the way the repeated single calls do: the earlier entry is displaced,

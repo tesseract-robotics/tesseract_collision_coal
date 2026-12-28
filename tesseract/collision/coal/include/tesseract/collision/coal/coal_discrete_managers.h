@@ -180,6 +180,10 @@ private:
    */
   void addCollisionObjects(const std::vector<COW::Ptr>& cows, bool defer_update = false);
 
+  // Replacement retires geometry and cache entries. Only explicit removal changes the active list.
+  Link2COW::node_type unregisterLink(const tesseract::common::LinkId& id);
+  bool unregisterLinks(const std::vector<tesseract::common::LinkId>& ids, bool forget_active);
+
   std::string name_;
 
   /** @brief Broad-phase Collision Manager for static collision objects */
