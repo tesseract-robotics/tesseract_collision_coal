@@ -1,6 +1,7 @@
 #include <tesseract/common/macros.h>
 TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
+#include <cmath>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 #include <tesseract/collision/test_suite/collision_octomap_octomap_unit.hpp>
@@ -13,9 +14,11 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 using namespace tesseract::collision;
 
-// Expected distances for each OctreeSubType combination with two 2m octrees at x=±1.1:
-//   SPHERE_OUTSIDE vs SPHERE_INSIDE: -0.0071 (slight penetration from sphere extensions)
-//   BOX vs BOX:                       0.2    (exact voxel boundaries, 0.2m gap)
+// The closest centres are 1.2 m apart. One sphere touches its leaf's corner, the other a face.
+namespace
+{
+const double SPHERE_PAIR_DISTANCE = 1.2 - std::hypot(0.5, 0.5, 0.5) - 0.5;
+}  // namespace
 
 // ---- Bullet: SPHERE_OUTSIDE vs SPHERE_INSIDE ----
 
@@ -69,13 +72,13 @@ TEST(TesseractCollisionUnit, CoalContinuousBVHCollisionOctomapOctomapUnit)  // N
   test_suite::runTest(checker, 0.2, tesseract::geometry::OctreeSubType::BOX, tesseract::geometry::OctreeSubType::BOX);
 }
 
-// ---- Coal: SPHERE_OUTSIDE vs SPHERE_INSIDE, Bullet's expectation ----
+// ---- Coal: SPHERE_OUTSIDE vs SPHERE_INSIDE ----
 
 TEST(TesseractCollisionUnit, CoalDiscreteBVHCollisionOctomapSphereOctomapUnit)  // NOLINT
 {
   tesseract_collision_coal::CoalDiscreteBVHManager checker;
   test_suite::runTest(checker,
-                      -0.0071,
+                      SPHERE_PAIR_DISTANCE,
                       tesseract::geometry::OctreeSubType::SPHERE_OUTSIDE,
                       tesseract::geometry::OctreeSubType::SPHERE_INSIDE);
 }
@@ -84,7 +87,7 @@ TEST(TesseractCollisionUnit, CoalContinuousBVHCollisionOctomapSphereOctomapUnit)
 {
   tesseract_collision_coal::CoalCastBVHManager checker;
   test_suite::runTest(checker,
-                      -0.0071,
+                      SPHERE_PAIR_DISTANCE,
                       tesseract::geometry::OctreeSubType::SPHERE_OUTSIDE,
                       tesseract::geometry::OctreeSubType::SPHERE_INSIDE);
 }

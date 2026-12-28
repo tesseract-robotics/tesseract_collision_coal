@@ -70,11 +70,11 @@ void expectRefused(Manager& checker,
 
 TEST(CoalGeometrySupportUnit, SphereOctreeBecomesOneSpherePerOccupiedLeaf)  // NOLINT
 {
-  // Bullet's radii (bullet_utils.cpp, createShapePrimitive for an Octree): half the leaf edge inside the
-  // leaf, half its face diagonal around it.
+  // A leaf's inscribed sphere touches the face, its circumscribed sphere a corner.
+  const double corner_distance = Eigen::Vector3d::Constant(LEAF / 2.0).norm();
   using tesseract::geometry::OctreeSubType;
   for (const auto& [sub_type, radius] : { std::pair{ OctreeSubType::SPHERE_INSIDE, LEAF / 2.0 },
-                                          std::pair{ OctreeSubType::SPHERE_OUTSIDE, std::sqrt(2.0) * LEAF / 2.0 } })
+                                          std::pair{ OctreeSubType::SPHERE_OUTSIDE, corner_distance } })
   {
     Eigen::Isometry3d shape_pose = Eigen::Isometry3d::Identity();
     shape_pose.translation() = Eigen::Vector3d(1, 2, 3);
