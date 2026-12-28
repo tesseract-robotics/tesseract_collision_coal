@@ -124,6 +124,13 @@ NOTE: To speed up clean build you may want to add tesseract_ext to an extended w
 
 NOTE: Install TaskFlow from [ROS-Industrial PPA](https://launchpad.net/~ros-industrial/+archive/ubuntu/ppa).
 
+### Measuring Coal narrowphase work
+
+The discrete and cast managers add primitive tests to `tesseract::collision::narrowphaseStats()` on the calling thread.
+To count mesh–shape leaf and bounding-volume tests too, build Coal with `-DCOAL_ENABLE_TRAVERSAL_STATS=ON`, then build this plugin against it.
+Check `coal::traversalStatsEnabled()` before interpreting a zero. With traversal counting disabled, the plugin leaves those two totals unchanged.
+Read the totals before and after a query on the same thread to measure its work, including pairs that miss.
+
 ### Building with Clang-Tidy Enabled
 
 Must pass the -DTESSERACT_ENABLE_CLANG_TIDY=ON to cmake when building. This is automatically enabled if cmake argument -DTESSERACT_ENABLE_TESTING_ALL=ON is passed.
