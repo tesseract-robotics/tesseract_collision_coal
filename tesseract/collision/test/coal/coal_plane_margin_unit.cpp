@@ -69,7 +69,105 @@ std::size_t slotOf(const ContactResult& contact, const std::string& link)
 {
   return (contact.link_ids[0].name() == link) ? 0U : 1U;
 }
+
+// Both test shapes extend 0.1 m below their origins. The deepest end of a
+// vertical sweep must provide the world witness and the time in either direction.
+void checkPinnedSweep(const std::string& name,
+                      const CollisionShapeConstPtr& shape,
+                      double high_z,
+                      double low_z,
+                      double margin)
+{
+  const tesseract::common::VectorIsometry3d poses{ Eigen::Isometry3d::Identity() };
+  CoalCastBVHManager checker;
+  checker.setActiveCollisionObjects({ LinkId(name) });
+  checker.addCollisionObject(
+      LinkId("plane"), 0, { std::make_shared<tesseract::geometry::Plane>(0.0, 0.0, 1.0, 0.0) }, poses, true);
+  checker.addCollisionObject(LinkId(name), 0, { shape }, poses, true);
+  checker.setDefaultCollisionMargin(margin);
+  for (const bool reverse : { false, true })
+  {
+    SCOPED_TRACE(reverse ? "parting" : "closing");
+    const auto start = at(0.0, reverse ? low_z : high_z);
+    const auto end = at(0.0, reverse ? high_z : low_z);
+    checker.setCollisionObjectsTransform(name, start, end);
+    const auto found = contacts(checker);
+    ASSERT_EQ(found.size(), 1U);
+    const auto& contact = found.front();
+    const auto slot = slotOf(contact, name);
+    EXPECT_NEAR(contact.distance, low_z - RADIUS, TOLERANCE);
+    EXPECT_EQ(contact.cc_type[slot],
+              reverse ? ContinuousCollisionType::CCType_Time0 : ContinuousCollisionType::CCType_Time1);
+    EXPECT_EQ(contact.cc_time[slot], reverse ? 0.0 : 1.0);
+    EXPECT_TRUE(contact.cc_transform[slot].isApprox(end, TOLERANCE));
+    EXPECT_NEAR(contact.nearest_points[slot].z(), low_z - RADIUS, TOLERANCE);
+    EXPECT_NEAR(contact.nearest_points[1U - slot].z(), 0.0, TOLERANCE);
+    EXPECT_LT(
+        (contact.nearest_points[slot] - contact.nearest_points[1U - slot] - contact.distance * Eigen::Vector3d::UnitZ())
+            .norm(),
+        TOLERANCE);
+    for (const auto i : { 0U, 1U })
+      EXPECT_LT((contact.transform[i] * contact.nearest_points_local[i] - contact.nearest_points[i]).norm(), TOLERANCE);
+  }
+}
 }  // namespace
+
+TEST(CoalPlaneMarginUnit, ConvexFaceUsesTheSameLocalAndWorldWitness)  // NOLINT
+{
+  // A 200 mm cube has four equally low corners. A face average is a different
+  // point from the corner returned by the hull's support query.
+  auto vertices = std::make_shared<tesseract::common::VectorVector3d>();
+  for (const double z : { -RADIUS, RADIUS })
+    for (const double y : { -RADIUS, RADIUS })
+      for (const double x : { -RADIUS, RADIUS })
+        vertices->emplace_back(x, y, z);
+  auto faces = std::make_shared<Eigen::VectorXi>(30);
+  *faces << 4, 0, 2, 3, 1, 4, 4, 5, 7, 6, 4, 0, 1, 5, 4, 4, 2, 6, 7, 3, 4, 0, 4, 6, 2, 4, 1, 3, 7, 5;
+  checkPinnedSweep("cube", std::make_shared<tesseract::geometry::ConvexMesh>(vertices, faces, 6), 0.4, 0.14, 0.05);
+}
+
+TEST(CoalPlaneMarginUnit, ShortSweepUsesThePenetratingEndpoint)  // NOLINT
+{
+  // A 0.4 mm sweep goes from 0.2 mm clear to 0.2 mm penetration. The midpoint
+  // touches the plane, so it cannot be the witness of the reported penetration.
+  checkPinnedSweep("sphere", std::make_shared<tesseract::geometry::Sphere>(RADIUS), 0.1002, 0.0998, 0.0);
+}
+
+TEST(CoalPlaneMarginUnit, OffsetSphereRotatesTowardThePlaneAtFixedLinkHeight)  // NOLINT
+{
+  // The link stays at the same height while its sphere moves down by the offset.
+  constexpr double offset = 0.2;
+  constexpr double gap = 0.04;
+  const auto start = at(0.0, above(gap) + offset);
+  auto end = start;
+  end.rotate(Eigen::AngleAxisd(std::acos(0.0), Eigen::Vector3d::UnitY()));
+  for (const bool compensate : { false, true })
+  {
+    CoalCastBVHManager checker("test", compensate);
+    checker.setActiveCollisionObjects({ LinkId("sphere") });
+    checker.addCollisionObject(LinkId("plane"),
+                               0,
+                               { std::make_shared<tesseract::geometry::Plane>(0.0, 0.0, 1.0, 0.0) },
+                               { Eigen::Isometry3d::Identity() },
+                               true);
+    checker.addCollisionObject(
+        LinkId("sphere"), 0, { std::make_shared<tesseract::geometry::Sphere>(RADIUS) }, { at(offset, 0.0) }, true);
+    checker.setDefaultCollisionMargin(0.05);
+    checker.setCollisionObjectsTransform("sphere", start, end);
+    const auto found = contacts(checker);
+    ASSERT_EQ(found.size(), 1U);
+    const auto& contact = found.front();
+    const auto slot = slotOf(contact, "sphere");
+    // The outermost point of the sphere traces a quarter circle of radius offset + RADIUS.
+    const double padding = compensate ? (offset + RADIUS) * (1.0 - std::sqrt(0.5)) : 0.0;
+    EXPECT_NEAR(contact.distance, gap - padding, TOLERANCE);
+    EXPECT_EQ(contact.cc_type[slot], ContinuousCollisionType::CCType_Time1);
+    EXPECT_EQ(contact.cc_time[slot], 1.0);
+    const Eigen::Vector3d witness(0, 0, gap - padding);
+    EXPECT_LT((contact.nearest_points[slot] - witness).norm(), TOLERANCE);
+    EXPECT_LT((start * contact.nearest_points_local[slot] - witness).norm(), TOLERANCE);
+  }
+}
 
 TEST(CoalPlaneMarginUnit, DiscretePlaneIsSeenUpToTheMargin)  // NOLINT
 {
@@ -167,7 +265,11 @@ TEST(CoalPlaneMarginUnit, SphereSweptPastAStaticPlane)  // NOLINT
     const ContactResultVector found = contacts(checker);
     ASSERT_EQ(found.size(), 1U);
     EXPECT_NEAR(found[0].distance, near_gap, TOLERANCE);
-    EXPECT_EQ(found[0].cc_type[slotOf(found[0], "sphere")], ContinuousCollisionType::CCType_Between);
+    const auto sphere = slotOf(found[0], "sphere");
+    EXPECT_EQ(found[0].cc_type[sphere], ContinuousCollisionType::CCType_Between);
+    EXPECT_EQ(found[0].cc_time[sphere], 0.5);
+    EXPECT_LT((found[0].nearest_points[sphere] - Eigen::Vector3d(0, 0, near_gap)).norm(), TOLERANCE);
+    EXPECT_LT((found[0].nearest_points_local[sphere] - Eigen::Vector3d(0, 0, -RADIUS)).norm(), TOLERANCE);
   }
 
   // Ending beyond the margin, the sweep is never near enough.

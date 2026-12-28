@@ -1114,6 +1114,47 @@ static bool isPlaneHullPair(const coal::CollisionGeometry& g1, const coal::Colli
          (t2 == coal::GEOM_PLANE && dynamic_cast<const CastHullShape*>(&g1) != nullptr);
 }
 
+// A plane gives the support direction exactly. Keep the winning endpoint when
+// selecting the hull support, before averaging a face or applying a GJK tolerance
+// could give a different point or time. Both projections use the start shape frame.
+static SweepWitness planeSupport(const CastHullShape& hull, const coal::Vec3s& direction, coal::Vec3s& point)
+{
+  const auto* shape = hull.getUnderlyingShape().get();
+  const auto& motion = hull.getCastTransform();
+  constexpr auto with_radius = coal::details::SupportOptions::WithSweptSphere;
+  SweepWitness w;
+  w.pt_local1 = coal::details::getSupport<with_radius>(
+      shape, motion.getRotation().transpose() * direction, hull.getHint1(), hull.getSupportData1());
+  w.pt_local0 = hull.isCastIdentity() ?
+                    w.pt_local1 :
+                    coal::details::getSupport<with_radius>(shape, direction, hull.getHint0(), hull.getSupportData0());
+  const coal::Vec3s end = motion.transform(w.pt_local1);
+  const auto start_support = direction.dot(w.pt_local0);
+  const auto end_support = direction.dot(end);
+  if (start_support > end_support)
+  {
+    point = w.pt_local0;
+    w.cc_type = ContinuousCollisionType::CCType_Time0;
+    w.cc_time = 0;
+  }
+  else if (end_support > start_support)
+  {
+    point = end;
+    w.cc_type = ContinuousCollisionType::CCType_Time1;
+    w.cc_time = 1;
+  }
+  else
+  {
+    // The entire edge supports the plane. Its midpoint is invariant under reversal.
+    point = (w.pt_local0 + end) / 2.0;
+    w.cc_type = ContinuousCollisionType::CCType_Between;
+    w.cc_time = 0.5;
+  }
+  // The hull's arc compensation is additional to the underlying shape's radius.
+  point += hull.getSweptSphereRadius() * direction;
+  return w;
+}
+
 /**
  * @brief Collide a plane and a swept hull, adding a contact to @p result as coal's ShapeShapeCollider does.
  * @details Coal's own rule for a plane and a convex shape (details::planeDistance): the plane is two halfspaces,
@@ -1121,32 +1162,32 @@ static bool isPlaneHullPair(const coal::CollisionGeometry& g1, const coal::Colli
  * the two is the distance. Exact for the hull, which is convex. @p g1 and @p g2 are a plane and a CastHullShape
  * in either order, at @p tf1 and @p tf2; the normal points from @p g1 to @p g2.
  */
-static void collidePlaneHull(const coal::CollisionGeometry& g1,
-                             const coal::Transform3s& tf1,
-                             const coal::CollisionGeometry& g2,
-                             const coal::Transform3s& tf2,
-                             const coal::CollisionRequest& request,
-                             coal::CollisionResult& result)
+static std::optional<SweepWitness> collidePlaneHull(const coal::CollisionGeometry& g1,
+                                                    const coal::Transform3s& tf1,
+                                                    const coal::CollisionGeometry& g2,
+                                                    const coal::Transform3s& tf2,
+                                                    const coal::CollisionRequest& request,
+                                                    coal::CollisionResult& result)
 {
   // Coal disables a pair at minus infinity. Skip both support queries in that case.
   if (request.security_margin == -std::numeric_limits<coal::Scalar>::infinity())
-    return;
+    return std::nullopt;
 
   const bool plane_first = g1.getNodeType() == coal::GEOM_PLANE;
   const auto& plane = static_cast<const coal::Plane&>(plane_first ? g1 : g2);
-  const auto& hull = static_cast<const coal::ShapeBase&>(plane_first ? g2 : g1);
+  const auto& hull = static_cast<const CastHullShape&>(plane_first ? g2 : g1);
   const coal::Transform3s& hull_tf = plane_first ? tf2 : tf1;
 
   coal::Scalar distance = -std::numeric_limits<coal::Scalar>::infinity();
   coal::Vec3s on_plane;
   coal::Vec3s on_hull;
   coal::Vec3s plane_to_hull;
+  SweepWitness witness;
   for (const coal::Halfspace& side : coal::transformToHalfspaces(plane, plane_first ? tf1 : tf2))
   {
-    int hint = 0;
-    const coal::Vec3s support =
-        hull_tf.transform(coal::details::getSupport<coal::details::SupportOptions::WithSweptSphere>(
-            &hull, hull_tf.getRotation().transpose() * -side.n, hint));
+    coal::Vec3s point;
+    const auto candidate = planeSupport(hull, hull_tf.getRotation().transpose() * -side.n, point);
+    const coal::Vec3s support = hull_tf.transform(point);
     const coal::Scalar side_distance = side.signedDistance(support);
     // The first side wins a tie, as in details::planeDistance.
     if (side_distance > distance)
@@ -1155,12 +1196,13 @@ static void collidePlaneHull(const coal::CollisionGeometry& g1,
       on_hull = support;
       on_plane = support - side_distance * side.n;
       plane_to_hull = side.n;
+      witness = candidate;
     }
   }
 
   if (distance - request.security_margin > request.collision_distance_threshold ||
       result.numContacts() >= request.num_max_contacts)
-    return;
+    return std::nullopt;
 
   if (plane_first)
     result.addContact(
@@ -1168,6 +1210,7 @@ static void collidePlaneHull(const coal::CollisionGeometry& g1,
   else
     result.addContact(
         coal::Contact(&g1, &g2, coal::Contact::NONE, coal::Contact::NONE, on_hull, on_plane, -plane_to_hull, distance));
+  return witness;
 }
 
 /// Build the cache entry of a collision object pair. @p cow1 and @p cow2 are the wrappers of @p co1 and
@@ -1307,13 +1350,14 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
   col_result = new_col_result;
 
   // Both objects sit at their start poses: a swept pair's motion is all in its hull.
+  std::optional<SweepWitness> plane_witness;
   if (entry.second_geometry != nullptr)
-    collidePlaneHull(*entry.first_geometry,
-                     co1->getTransform(),
-                     *entry.second_geometry,
-                     co2->getTransform(),
-                     cached_request,
-                     col_result);
+    plane_witness = collidePlaneHull(*entry.first_geometry,
+                                     co1->getTransform(),
+                                     *entry.second_geometry,
+                                     co2->getTransform(),
+                                     cached_request,
+                                     col_result);
   else
     entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
 
@@ -1391,6 +1435,22 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
       // swept.
       const int held_hint = col_result.cached_support_func_guess[entry.sweeps_first ? 1 : 0];
       populatePairSweepFields(contact, *pair, held_hint, use_flat);
+    }
+    else if (plane_witness)
+    {
+      const auto slot = (entry.first_geometry->getNodeType() == coal::GEOM_PLANE) ? idx1 : idx0;
+      const auto* link = static_cast<const CastCollisionObjectWrapper*>(slot == 0 ? cd1 : cd2);
+      contact.cc_transform[slot] = link->getSweepEndTransform();
+      contact.cc_type[slot] = plane_witness->cc_type;
+      contact.cc_time[slot] = plane_witness->cc_time;
+      // Endpoint contacts already have the world witness in the link's start frame.
+      // Between endpoints, the local point averages the supports in the shape frame.
+      if (plane_witness->cc_type == ContinuousCollisionType::CCType_Between)
+      {
+        const auto& shape_tf = (slot == 0 ? o1 : o2)->getTransform();
+        const coal::Vec3s local = (plane_witness->pt_local0 + plane_witness->pt_local1) / 2.0;
+        contact.nearest_points_local[slot] = applyInverse(contact.transform[slot], shape_tf.transform(local));
+      }
     }
     else if (entry.is_cast)
     {
