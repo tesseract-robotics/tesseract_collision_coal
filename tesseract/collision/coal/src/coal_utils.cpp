@@ -1129,15 +1129,19 @@ static SweepWitness planeSupport(const CastHullShape& hull, const coal::Vec3s& d
                     w.pt_local1 :
                     coal::details::getSupport<with_radius>(shape, direction, hull.getHint0(), hull.getSupportData0());
   const coal::Vec3s end = motion.transform(w.pt_local1);
-  const auto start_support = direction.dot(w.pt_local0);
-  const auto end_support = direction.dot(end);
-  if (start_support > end_support)
+  // Each term sees one product, at most two sums and the final difference.
+  // Four unit roundoffs (two epsilons) scale with the absolute terms in metres:
+  // a long tangential sweep can cancel almost entirely in either projection.
+  constexpr auto projection_roundoff = 2 * std::numeric_limits<coal::Scalar>::epsilon();
+  const auto tie = projection_roundoff * direction.cwiseAbs().dot(w.pt_local0.cwiseAbs() + end.cwiseAbs());
+  const auto gain = direction.dot(end) - direction.dot(w.pt_local0);
+  if (gain < -tie)
   {
     point = w.pt_local0;
     w.cc_type = ContinuousCollisionType::CCType_Time0;
     w.cc_time = 0;
   }
-  else if (end_support > start_support)
+  else if (gain > tie)
   {
     point = end;
     w.cc_type = ContinuousCollisionType::CCType_Time1;

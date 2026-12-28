@@ -133,6 +133,50 @@ TEST(CoalPlaneMarginUnit, ShortSweepUsesThePenetratingEndpoint)  // NOLINT
   checkPinnedSweep("sphere", std::make_shared<tesseract::geometry::Sphere>(RADIUS), 0.1002, 0.0998, 0.0);
 }
 
+TEST(CoalPlaneMarginUnit, ObliqueSweepKeepsItsWitnessOnReversal)  // NOLINT
+{
+  CoalCastBVHManager checker;
+  checker.setActiveCollisionObjects({ LinkId("sphere") });
+  const tesseract::common::VectorIsometry3d poses{ Eigen::Isometry3d::Identity() };
+  ASSERT_TRUE(checker.addCollisionObject(
+      LinkId("plane"), 0, { std::make_shared<tesseract::geometry::Plane>(1.0, 1.0, 0.0, 0.0) }, poses));
+  ASSERT_TRUE(checker.addCollisionObject(
+      LinkId("sphere"), 0, { std::make_shared<tesseract::geometry::Sphere>(RADIUS) }, poses));
+
+  // The displacement (4, -4, 0) m is exactly parallel to x + y = 0.
+  // Eight ulps at x = 4.0625 m give a real slope of either sign above projection roundoff.
+  constexpr double step_m = 0x1p-47;
+  const Eigen::Vector3d normal = Eigen::Vector3d(1, 1, 0).normalized();
+  const auto a = at(0.0625, 0.0);
+  for (const double dx : { 0.0, -step_m, step_m })
+  {
+    auto b = at(4.0625 + dx, 0.0);
+    b.translation().y() = -4.0;
+    for (const bool reverse : { false, true })
+    {
+      SCOPED_TRACE(testing::Message() << "dx (m) " << dx << ", reverse " << reverse);
+      const auto& start = reverse ? b : a;
+      const auto& end = reverse ? a : b;
+      checker.setCollisionObjectsTransform("sphere", start, end);
+      const auto found = contacts(checker);
+      ASSERT_EQ(found.size(), 1U);
+      const auto& contact = found.front();
+      const auto sphere = slotOf(contact, "sphere");
+      const bool at_end = reverse ? dx > 0.0 : dx < 0.0;
+      const double time = dx == 0.0 ? 0.5 : (at_end ? 1.0 : 0.0);
+      EXPECT_EQ(contact.cc_time[sphere], time);
+      EXPECT_EQ(contact.cc_type[sphere],
+                dx == 0.0 ? ContinuousCollisionType::CCType_Between :
+                            (at_end ? ContinuousCollisionType::CCType_Time1 : ContinuousCollisionType::CCType_Time0));
+      const Eigen::Vector3d centre = (1.0 - time) * start.translation() + time * end.translation();
+      const Eigen::Vector3d on_sphere = centre - RADIUS * normal;
+      const Eigen::Vector3d on_plane = centre - centre.dot(normal) * normal;
+      EXPECT_LT((contact.nearest_points[sphere] - on_sphere).norm(), TOLERANCE);
+      EXPECT_LT((contact.nearest_points[1U - sphere] - on_plane).norm(), TOLERANCE);
+    }
+  }
+}
+
 TEST(CoalPlaneMarginUnit, OffsetSphereRotatesTowardThePlaneAtFixedLinkHeight)  // NOLINT
 {
   // The link stays at the same height while its sphere moves down by the offset.
