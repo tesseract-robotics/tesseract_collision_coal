@@ -58,6 +58,15 @@ namespace tesseract::collision::tesseract_collision_coal
 static const CollisionShapesConst EMPTY_COLLISION_SHAPES_CONST;
 static const tesseract::common::VectorIsometry3d EMPTY_COLLISION_SHAPES_TRANSFORMS;
 
+// A plane participates at one pose by default, but cannot be explicitly selected for casting.
+// Check the whole request before changing any registration or filter, including a replacement.
+static void checkNamedLink(const tesseract::common::LinkId& id, const CollisionShapesConst& shapes)
+{
+  for (const auto& shape : shapes)
+    if (shape->getType() == tesseract::geometry::GeometryType::PLANE)
+      throw std::runtime_error("Link '" + id.name() + "': a plane cannot be named in the active set");
+}
+
 CoalCastBVHManager::CoalCastBVHManager(std::string name, bool d_arc_compensation, bool relative_cast)
   : name_(std::move(name)), d_arc_compensation_(d_arc_compensation)
 {
@@ -98,12 +107,16 @@ bool CoalCastBVHManager::addCollisionObject(const tesseract::common::LinkId& id,
                                             const tesseract::common::VectorIsometry3d& shape_poses,
                                             bool enabled)
 {
+  if (active_.count(id) != 0)
+    checkNamedLink(id, shapes);
+
   if (link2cow_.find(id) != link2cow_.end())
     removeCollisionObject(id);
 
   const COW::Ptr new_cow = createCoalCollisionObject(id, mask_id, shapes, shape_poses, enabled);
   if (new_cow != nullptr)
   {
+    initializeCollisionObjectFilter(active_, *new_cow);
     addCollisionObject(new_cow);
     return true;
   }
@@ -115,6 +128,9 @@ bool CoalCastBVHManager::addCollisionObjects(const std::vector<CollisionObjectSp
 {
   std::vector<COW::Ptr> cows;
   const bool success = buildCoalCollisionObjects(objects, cows);
+  for (const auto& cow : cows)
+    if (active_.count(cow->getLinkId()) != 0)
+      checkNamedLink(cow->getLinkId(), cow->getCollisionGeometries());
 
   // The primitive does not displace an already-registered object, so do here what the single-object entry point
   // does. Skipping this orphans the old object's broadphase proxy. Every id the batch names is removed, including
@@ -127,6 +143,9 @@ bool CoalCastBVHManager::addCollisionObjects(const std::vector<CollisionObjectSp
     displaced.push_back(obj.id);
 
   removeCollisionObjects(displaced);
+
+  for (const auto& cow : cows)
+    initializeCollisionObjectFilter(active_, *cow);
 
   if (!cows.empty())
     addCollisionObjects(cows, /*defer_update=*/false);
@@ -175,7 +194,7 @@ bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& 
 
     // Every link in link2cow_ has a mate in link2castcow_; both add paths write the two maps together
     // and this is the only place either is erased.
-    auto it_cast = link2castcow_.find(id);
+    auto it_cast = link2castcow_.find(it->first);
     assert(it_cast != link2castcow_.end());
 
     // Add registers a static link through its regular wrapper and any other link through its cast
@@ -192,9 +211,12 @@ bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& 
     // pass covers both, which matters because a pass is linear in the whole cache.
     invalidateCacheFor(collision_cache, objects, it_cast->second->getCollisionObjects());
 
+    const bool removed_last_active = active_.erase(it->first) != 0 && active_.empty();
     link2cow_.erase(it);
-    active_.erase(id);
     link2castcow_.erase(it_cast);
+    // Removing the final named link makes every remaining link active.
+    if (removed_last_active)
+      setActiveCollisionObjects({});
 
     return true;
   }
@@ -204,6 +226,7 @@ bool CoalCastBVHManager::removeCollisionObject(const tesseract::common::LinkId& 
 
 bool CoalCastBVHManager::removeCollisionObjects(const std::vector<tesseract::common::LinkId>& ids)
 {
+  const bool had_active_list = !active_.empty();
   std::vector<CollisionObjectPtr> static_objs;
   std::vector<CollisionObjectPtr> dynamic_objs;
   std::vector<CollisionObjectPtr> all_regular_objs;
@@ -273,6 +296,10 @@ bool CoalCastBVHManager::removeCollisionObjects(const std::vector<tesseract::com
 
   // A cache pass is linear in the whole cache, so the batch takes one instead of one per link.
   invalidateCacheFor(collision_cache, all_regular_objs, all_cast_objs);
+
+  // Change trees only after all removed objects have been unregistered.
+  if (had_active_list && active_.empty())
+    setActiveCollisionObjects({});
 
   return success;
 }
@@ -465,6 +492,13 @@ const std::vector<tesseract::common::LinkId>& CoalCastBVHManager::getCollisionOb
 
 void CoalCastBVHManager::setActiveCollisionObjects(const std::unordered_set<tesseract::common::LinkId>& ids)
 {
+  for (const auto& id : ids)
+  {
+    auto it = link2cow_.find(id);
+    if (it != link2cow_.end())
+      checkNamedLink(id, it->second->getCollisionGeometries());
+  }
+
   active_ = ids;
 
   for (auto& [id, cow] : link2cow_)

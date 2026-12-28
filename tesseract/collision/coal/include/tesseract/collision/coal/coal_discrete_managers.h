@@ -51,7 +51,11 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
 namespace tesseract::collision::tesseract_collision_coal
 {
-/** @brief A Coal implementation of the discrete contact manager */
+/** @brief A Coal implementation of the discrete contact manager.
+ *
+ * The default and an empty active list both activate every link, including links added later. With a nonempty
+ * list, only named links are active. Two static links are never checked against one another.
+ */
 class CoalDiscreteBVHManager : public DiscreteContactManager
 {
 public:

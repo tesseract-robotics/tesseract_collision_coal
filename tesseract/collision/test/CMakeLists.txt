@@ -87,6 +87,7 @@ add_gtest(${PROJECT_NAME}_get_objects_transform_unit get_collision_objects_trans
 add_gtest(${PROJECT_NAME}_coal_casthullshape_unit coal/coal_casthullshape_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_casthullshape_behavior_unit coal/coal_casthullshape_behavior_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_cache_pair_unit coal/coal_cache_pair_unit.cpp)
+add_gtest(${PROJECT_NAME}_coal_active_default_unit coal/coal_active_default_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_collision_geometry_cache_unit coal/coal_collision_geometry_cache_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_utils_shape_conversion_unit coal/coal_utils_shape_conversion_unit.cpp)
 add_gtest(${PROJECT_NAME}_coal_collision_object_wrapper_unit coal/coal_collision_object_wrapper_unit.cpp)

@@ -1729,6 +1729,14 @@ void applyCollisionFilterMask(CollisionObjectWrapperBase& cow)
     cow.m_collisionFilterMask = CollisionFilterGroups::StaticFilter | CollisionFilterGroups::KinematicFilter;
 }
 
+void initializeCollisionObjectFilter(const std::unordered_set<tesseract::common::LinkId>& active_ids,
+                                     CollisionObjectWrapperBase& cow)
+{
+  cow.m_collisionFilterGroup = isLinkActive(active_ids, cow.getLinkId()) ? CollisionFilterGroups::KinematicFilter :
+                                                                           CollisionFilterGroups::StaticFilter;
+  applyCollisionFilterMask(cow);
+}
+
 bool applyCollisionMarginThreshold(CollisionObjectWrapperBase& cow,
                                    const tesseract::common::CollisionMarginData& margin_data)
 {
@@ -1806,7 +1814,7 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
   {
     if (isStatic(*cow) && !hasSweptForm(*cow))
     {
-      // Static -> kinematic for a link Coal cannot sweep (a mesh): the cast wrapper stays deferred and the
+      // Static -> kinematic for a link Coal cannot sweep (a mesh, a plane): the cast wrapper stays deferred and the
       // regular objects move to the dynamic tree, where the link is collided at its one pose, unswept. A
       // cast transform on it is refused (CoalCastBVHManager). Nothing about the regular wrapper's pose or
       // AABB changes, so its cached GJK guesses stay valid.
@@ -1852,10 +1860,12 @@ void updateCollisionObjectFilters(const std::unordered_set<tesseract::common::Li
 
 /// The classification makeCastCollisionObject builds by: a shape is wrapped in a CastHullShape, an octree is
 /// expanded into castable boxes, and anything else (a mesh, a height field) has no swept form. A plane is a
-/// shape here, so promoting a plane link still reaches makeCastCollisionObject's refusal rather than going
-/// active uncast.
+/// shape with no support function, so it has none either.
 static bool hasSweptForm(const coal::CollisionGeometry& geometry)
 {
+  if (geometry.getNodeType() == coal::GEOM_PLANE)
+    return false;
+
   return dynamic_cast<const coal::ShapeBase*>(&geometry) != nullptr ||
          dynamic_cast<const coal::OcTree*>(&geometry) != nullptr;
 }

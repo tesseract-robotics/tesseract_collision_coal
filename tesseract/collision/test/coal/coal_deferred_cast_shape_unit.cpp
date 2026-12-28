@@ -13,6 +13,10 @@ TESSERACT_COMMON_IGNORE_WARNINGS_POP
 using namespace tesseract::collision;
 using namespace tesseract_collision_coal;
 
+/// A link no test adds: an active list holding only it makes every link static. An empty list makes every link
+/// active (isLinkActive).
+static const char* const STATIC_ONLY = "no_such_link";
+
 /**
  * @brief Verify deferred cast shape construction in CoalCastBVHManager.
  *
@@ -26,6 +30,9 @@ class DeferredCastShapeUnit : public ::testing::Test
 protected:
   void SetUp() override
   {
+    // An active list naming neither link: both are added static (with no list, every link is active).
+    checker_.setActiveCollisionObjects({ STATIC_ONLY });
+
     // Add static octree (2m box at origin, res 0.5m)
     tesseract::common::GeneralResourceLocator locator;
     std::string path = locator.locateResource("package://tesseract/support/meshes/box_2m.bt")->getFilePath();
@@ -98,7 +105,7 @@ TEST_F(DeferredCastShapeUnit, DemotionPreservesExpansion)  // NOLINT
 {
   // Promote, then demote
   checker_.setActiveCollisionObjects({ "octree_link", "cyl_link" });
-  checker_.setActiveCollisionObjects({});
+  checker_.setActiveCollisionObjects({ STATIC_ONLY });
 
   // Expanded cast COW should be cached — not reverted to raw OcTree.
   const auto* cast_cow = checker_.getCastCollisionObject("octree_link");
@@ -110,7 +117,7 @@ TEST_F(DeferredCastShapeUnit, RePromotionSkipsReExpansion)  // NOLINT
 {
   // Promote -> demote -> re-promote
   checker_.setActiveCollisionObjects({ "octree_link", "cyl_link" });
-  checker_.setActiveCollisionObjects({});
+  checker_.setActiveCollisionObjects({ STATIC_ONLY });
   checker_.setActiveCollisionObjects({ "octree_link", "cyl_link" });
 
   const auto* cast_cow = checker_.getCastCollisionObject("octree_link");
@@ -217,7 +224,7 @@ TEST_F(DeferredCastShapeUnit, DemotionPreservesConvexHulls)  // NOLINT
 {
   // A built wrapper is kept across demotion, so re-promotion clears the sweep rather than rebuilding.
   checker_.setActiveCollisionObjects({ "cyl_link" });
-  checker_.setActiveCollisionObjects({});
+  checker_.setActiveCollisionObjects({ STATIC_ONLY });
 
   const auto* cast_cow = checker_.getCastCollisionObject("cyl_link");
   ASSERT_NE(cast_cow, nullptr);

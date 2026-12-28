@@ -65,11 +65,13 @@ namespace tesseract::collision::tesseract_collision_coal
  * wrapper, it may hold any geometry Coal can collide - a mesh, a raw octree - whether or not that geometry
  * has a swept form.
  *
- * A link whose geometry has no swept form (a mesh) may still be active. Its cast wrapper then stays deferred
- * and its regular wrapper is registered in the dynamic broadphase: it is collided at its one pose, unswept,
- * against static and other active links, under the allowed-pair filter. Giving it a cast transform (two poses)
- * throws, naming the link, and leaves the manager as it was. No mesh is ever swept: under relative cast such a
- * link is never given a hull of relative motion, and the other link of its pair is collided through its own hull.
+ * The default and an empty active list both activate every link, including links added later. With a nonempty
+ * list, only named links are active. Two static links are never checked against one another.
+ *
+ * Meshes and planes participate at one pose. Their cast wrappers stay deferred and their regular wrappers
+ * join the dynamic broadphase. Two equal poses set that one pose. A sweep between distinct poses throws
+ * before the manager changes. The other link may still sweep against them. Explicitly naming a plane in
+ * a nonempty active list is refused, whether the plane or the list is added first.
  *
  * Under relative cast, the default (see kDefaultRelativeCast), two kinematic links are not collided hull
  * against hull, which would report a contact wherever they pass through the same space at different times.

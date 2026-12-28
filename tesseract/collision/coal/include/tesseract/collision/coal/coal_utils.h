@@ -433,6 +433,18 @@ bool buildCoalCollisionObjects(const std::vector<CollisionObjectSpec>& objects, 
 void applyCollisionFilterMask(CollisionObjectWrapperBase& cow);
 
 /**
+ * @brief Filter a new collision object as its link stands under @p active_ids, before it joins a broadphase.
+ *
+ * isLinkActive considers a link active when the active list names it or the list is empty.
+ * A wrapper is built static, so without this a link added before any
+ * setActiveCollisionObjects call would be static, and two such links would never be checked against each other.
+ * @param active_ids The manager's active list
+ * @param cow The new collision object wrapper
+ */
+void initializeCollisionObjectFilter(const std::unordered_set<tesseract::common::LinkId>& active_ids,
+                                     CollisionObjectWrapperBase& cow);
+
+/**
  * @brief Check whether a collision object is filtered as static, i.e. its link is not active.
  *
  * Static is the single value StaticFilter, and the exact complement of isKinematic. Ask through this
@@ -549,7 +561,7 @@ inline bool castCowNeedsSweptBuild(const CastCollisionObjectWrapper& cast_cow)
 
 /**
  * @brief Check whether every collision object of a link has a swept form Coal can build: a convex shape (wrapped
- * in a CastHullShape) or an octree (expanded into castable boxes). A mesh or a height field has none.
+ * in a CastHullShape) or an octree (expanded into castable boxes). A mesh, a height field or a plane has none.
  *
  * This is the classification makeCastCollisionObject builds by, so a link for which it is false is one whose
  * cast wrapper is never built: it stays deferred whether the link is static or active.
