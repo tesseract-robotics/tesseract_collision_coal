@@ -286,6 +286,31 @@ TEST(CoalBulkAddUnit, CastReplacementWithBorrowedInputs)  // NOLINT
   runBorrowedReplacementTest<CoalCastBVHManager>();
 }
 
+TEST(CoalBulkAddUnit, ReplacementWithInputsBorrowedFromCastWrapper)  // NOLINT
+{
+  CoalCastBVHManager manager;
+  auto spec = boxSpec(LinkId("tool"));
+  spec.mask_id = 17;
+  spec.shape_poses = { at(0.25) };
+  manager.setActiveCollisionObjects({ spec.id });
+  ASSERT_TRUE(manager.addCollisionObjects({ spec }));
+
+  // The cast wrapper has its own vectors. Its pointer expires on replacement, so obtain it again afterwards.
+  const auto* original = manager.getCastCollisionObject(spec.id);
+  ASSERT_NE(original, nullptr);
+  ASSERT_TRUE(manager.addCollisionObject(original->getLinkId(),
+                                         original->getTypeID(),
+                                         original->getCollisionGeometries(),
+                                         original->getCollisionGeometriesTransforms()));
+  const auto* replacement = manager.getCastCollisionObject(spec.id);
+  ASSERT_NE(replacement, nullptr);
+  EXPECT_EQ(replacement->getTypeID(), spec.mask_id);
+  EXPECT_EQ(replacement->getCollisionGeometries(), spec.shapes);
+  const auto& poses = replacement->getCollisionGeometriesTransforms();
+  ASSERT_EQ(poses.size(), 1U);
+  EXPECT_EQ(poses.front().matrix(), spec.shape_poses.front().matrix());
+}
+
 // A repeated id inside one batch resolves the way the repeated single calls do: the earlier entry is displaced,
 // so the last one decides the object and takes its position at the end of the list.
 template <typename ManagerType>

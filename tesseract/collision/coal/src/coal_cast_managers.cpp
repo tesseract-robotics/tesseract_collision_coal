@@ -98,7 +98,10 @@ bool CoalCastBVHManager::addCollisionObject(const tesseract::common::LinkId& id,
                                             const tesseract::common::VectorIsometry3d& shape_poses,
                                             bool enabled)
 {
-  // The caller can borrow id from the ordered list and the shapes and poses from the old wrapper.
+  // The caller can borrow the ID from the ordered list and all four arguments from either wrapper.
+  // unregisterLink returns the regular wrapper. Keep the cast wrapper's separate vectors alive too.
+  const auto cast = link2castcow_.find(id);
+  const CastCOW::Ptr displaced_cast = (cast == link2castcow_.end()) ? nullptr : cast->second;
   const auto displaced = unregisterLink(id);
   const auto& link = displaced.empty() ? id : displaced.key();
   const COW::Ptr new_cow = createCoalCollisionObject(link, mask_id, shapes, shape_poses, enabled);
