@@ -93,6 +93,9 @@ struct CollisionCacheEntry
   CastHullShape* pair_hull{ nullptr };
   /// The geometry the functor collides as its first object.
   const coal::CollisionGeometry* first_geometry{ nullptr };
+  /// Set on a pair of a plane and a swept hull, which collidePlaneHull collides in place of the functor: the
+  /// geometry it collides as its second object. Null on every other pair.
+  const coal::CollisionGeometry* second_geometry{ nullptr };
 };
 
 /** @brief Cache mapping collision object pairs to their precomputed collision functor and warm-start state */
