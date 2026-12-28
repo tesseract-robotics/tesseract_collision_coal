@@ -3,6 +3,7 @@ TESSERACT_COMMON_IGNORE_WARNINGS_PUSH
 #include <coal/traversal_stats.h>
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <limits>
 #include <memory>
 TESSERACT_COMMON_IGNORE_WARNINGS_POP
 
@@ -169,6 +170,33 @@ TEST(CoalNarrowphaseStatsUnit, PrimitiveTestsCountMissesButNotBroadphaseRejectio
   EXPECT_EQ(stats.primitive_tests, 2U);
   EXPECT_EQ(stats.leaf_tests, 0U);
   EXPECT_EQ(stats.box_tests, 0U);
+}
+
+TEST(CoalNarrowphaseStatsUnit, DisabledPairDoesNotRunAPrimitiveTest)  // NOLINT
+{
+  CoalDiscreteBVHManager manager;
+  const auto sphere = std::make_shared<tesseract::geometry::Sphere>(0.5);
+  const auto identity = Eigen::Isometry3d::Identity();
+  ASSERT_TRUE(manager.addCollisionObject("fixed", 0, { sphere }, { identity }));
+  ASSERT_TRUE(manager.addCollisionObject("moving", 0, { sphere }, { identity }));
+  manager.setActiveCollisionObjects({ "moving" });
+  manager.setDefaultCollisionMargin(0);
+  Eigen::Isometry3d pose = identity;
+  pose.translation().x() = 0.75;
+  manager.setCollisionObjectsTransform("moving", pose);
+
+  ContactResultMap results;
+  resetNarrowphaseStats();
+  manager.setCollisionMarginPair("fixed", "moving", -std::numeric_limits<double>::infinity());
+  manager.contactTest(results, ContactRequest(ContactTestType::ALL));
+  EXPECT_TRUE(results.empty());
+  EXPECT_EQ(narrowphaseStats().primitive_tests, 0U);
+
+  // The overlap is 0.25 m. A finite negative margin still tests the same pair.
+  manager.setCollisionMarginPair("fixed", "moving", -0.125);
+  manager.contactTest(results, ContactRequest(ContactTestType::ALL));
+  EXPECT_EQ(results.count(), 1);
+  EXPECT_EQ(narrowphaseStats().primitive_tests, 1U);
 }
 
 int main(int argc, char** argv)

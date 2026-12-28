@@ -1242,8 +1242,8 @@ bool CollisionCallback::collide(coal::CollisionObject* o1, coal::CollisionObject
   // Both objects sit at their start poses: a swept pair's motion is all in its hull.
   entry.functor(co1->getTransform(), co2->getTransform(), cached_request, col_result);
 
-  // Count work even when the pair misses. A pair of shapes runs one primitive test in either build.
-  if (!entry.multi_leaf)
+  // Count misses too. Only the -infinity sentinel makes ComputeCollision return before testing the shapes.
+  if (!entry.multi_leaf && cached_request.security_margin != -std::numeric_limits<coal::Scalar>::infinity())
     countPrimitiveTest();
 #ifdef COAL_ENABLE_TRAVERSAL_STATS
   if (traversal != nullptr)
